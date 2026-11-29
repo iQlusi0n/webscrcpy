@@ -3,6 +3,9 @@ import type { DeviceStreamSettings } from "@common/api.ts";
 /** Upper bound the server accepts for maxSize (see server/adb/options.ts). */
 const MAX_SIZE_CAP = 7680;
 
+/** A device that was never configured fits the screen; the Configure form shows the same default. */
+export const FIT_TO_SCREEN_DEFAULT = true;
+
 /**
  * "Fit to screen": derive scrcpy's max_size (the longer side of the encoded video) from the
  * browser window so the device never encodes more pixels than the page can show. The value is
@@ -14,11 +17,11 @@ export function fitMaxSize(viewportWidth: number, viewportHeight: number, device
   return Math.min(MAX_SIZE_CAP, Math.floor(longest / 8) * 8);
 }
 
-/** Applies the fit-to-screen rule to saved settings; the explicit maxSize wins when it is off. */
+/** Applies the fit-to-screen rule to saved settings; the explicit maxSize wins only when it is off. */
 export function resolveMaxSize(
   settings: DeviceStreamSettings,
   viewport: { width: number; height: number; dpr: number },
 ): DeviceStreamSettings {
-  if (!settings.fitToScreen) return settings;
+  if (!(settings.fitToScreen ?? FIT_TO_SCREEN_DEFAULT)) return settings;
   return { ...settings, maxSize: fitMaxSize(viewport.width, viewport.height, viewport.dpr) };
 }

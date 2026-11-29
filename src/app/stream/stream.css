@@ -1,21 +1,38 @@
-/* Stream view: vertical toolbar on the left, canvas area filling the rest, overlays on top. */
+/*
+ * Stream view: vertical toolbar on the left, video area beside it, overlays on top.
+ *
+ * The view has a natural size: the video area is the largest box with the video's aspect ratio
+ * that fits the host's limits (--stream-max-width / --stream-max-height, default: the viewport).
+ * video.ts publishes --video-width / --video-height on the video area whenever the picture size
+ * changes. Without this the host's incidental content (a modal title, the toolbar's button count)
+ * would decide how large the picture is.
+ */
 
 .stream-root {
+  --stream-toolbar-width: 49px; /* 36 button + 2 × 6 padding + 1 border */
   display: flex;
   flex-direction: row;
-  width: 100%;
-  height: 100%;
+  /* a flex item of the host container: stretched to its height, so a host shorter than the
+     toolbar makes the toolbar scroll instead of overflowing (height: 100% does not resolve here) */
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   background: var(--stream-bg, #000);
   color: var(--fg, #e6e6e6);
 }
 
+/* Fixed width so the video's fit can subtract it. Its height still counts: a short (landscape)
+   picture is centred beside a full toolbar rather than hiding buttons; it scrolls only when the
+   window itself is too short. */
 .stream-toolbar {
+  box-sizing: border-box;
+  width: var(--stream-toolbar-width);
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 6px;
-  overflow-y: auto;
+  overflow: hidden auto;
+  scrollbar-width: none;
   flex: 0 0 auto;
   background: var(--surface, #1b1b1f);
   border-right: 1px solid var(--border, #2d2d33);
@@ -48,7 +65,7 @@
 }
 
 .stream-toolbar-button:hover {
-  background: var(--surface-hover, #2a2a30);
+  background: var(--surface-2, #2a2a30);
 }
 
 .stream-toolbar-button:focus-visible {
@@ -62,10 +79,22 @@
 }
 
 .stream-video {
+  --stream-fit-height: min(
+    var(--stream-max-height, 100vh),
+    calc(
+      (var(--stream-max-width, 100vw) - var(--stream-toolbar-width)) *
+      var(--video-height, 16) /
+      var(--video-width, 9)
+    )
+  );
   position: relative;
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 0;
+  flex: 0 0 auto;
+  align-self: center;
+  margin-inline: auto;
+  width: calc(var(--stream-fit-height) * var(--video-width, 9) / var(--video-height, 16));
+  height: var(--stream-fit-height);
+  min-width: 200px;
+  min-height: 200px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -112,18 +141,31 @@
   pointer-events: none;
 }
 
+/* sits below the locked banner so both stay readable */
+.stream-decode-banner {
+  top: 56px;
+}
+
+/* Top edge: over the status bar, never over the navigation bar or the on-screen keyboard. */
 .stream-clipboard-prompt {
   position: absolute;
-  bottom: 12px;
+  top: 6px;
   left: 50%;
   transform: translateX(-50%);
-  padding: 8px 14px;
+  max-width: 90%;
+  padding: 4px 10px;
   border: none;
   border-radius: 6px;
   background: var(--accent, #4c8dff);
   color: var(--accent-fg, #fff);
-  font-size: 14px;
+  font-size: 12px;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+/* a visible banner owns the top edge; the prompt drops below both banner slots */
+.stream-locked-banner:not([hidden]) ~ .stream-clipboard-prompt {
+  top: 100px;
 }
 
 .stream-video.stream-drop-active {

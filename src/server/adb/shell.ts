@@ -19,6 +19,8 @@ import { type AdbService, describe } from "./service.ts";
 import { closeWith, LiveSockets } from "./ws.ts";
 
 const TERMINAL_TYPE = "xterm-256color";
+/** Keystrokes typed (or pasted) before the device PTY exists are held up to this many bytes. */
+const EARLY_INPUT_LIMIT_BYTES = 64 * 1024;
 
 interface ShellState {
   serial: string;
@@ -26,6 +28,8 @@ interface ShellState {
   starting: boolean;
   pty?: AdbShellProtocolPtyProcess | AdbNoneProtocolPtyProcess;
   input?: WritableStreamDefaultWriter<Uint8Array>;
+  earlyInput: Uint8Array[];
+  earlyInputBytes: number;
   closed: boolean;
 }
 
@@ -58,17 +62,24 @@ async function startPty(
   if (shellProtocol) {
     const pty = await shellProtocol.pty({ terminalType: TERMINAL_TYPE });
     state.pty = pty;
+    // Tango rejects `exited` when the socket ends without an exit packet (every kill does that);
+    // nobody awaits it on the close path, and an unobserved rejection takes the process down.
+    pty.exited.catch(() => undefined);
     await pty.resize(rows, cols);
   } else {
     log.warn(`${state.serial}: device lacks shell_v2; falling back to legacy pty (no resize, no exit code)`);
-    state.pty = await adb.subprocess.noneProtocol.pty();
+    const pty = await adb.subprocess.noneProtocol.pty();
+    state.pty = pty;
+    pty.exited.catch(() => undefined);
   }
   if (state.closed) {
     await state.pty.kill();
     return;
   }
   const pty = state.pty;
-  state.input = pty.input.getWriter() as WritableStreamDefaultWriter<Uint8Array>;
+  const input = pty.input.getWriter() as WritableStreamDefaultWriter<Uint8Array>;
+  state.input = input;
+  for (const chunk of state.earlyInput.splice(0)) input.write(chunk).catch(() => undefined);
   // Drain stdout to EOF first: the exit code is reported only after the last output has been sent.
   const reader = pty.output.getReader();
   try {
@@ -98,6 +109,7 @@ async function startPty(
 function closeShell(state: ShellState): void {
   if (state.closed) return;
   state.closed = true;
+  state.earlyInput.length = 0;
   void state.input?.close().catch(() => undefined);
   if (state.pty) void Promise.resolve(state.pty.kill()).catch(() => undefined);
 }
@@ -111,7 +123,7 @@ export function registerShell(router: AppRouter, service: AdbService, services: 
     (ctx: RequestContext): ShellState => {
       const serial = ctx.url.searchParams.get("serial");
       if (!isSerial(serial)) throw new HttpError(400, "invalid serial");
-      return { serial, starting: false, closed: false };
+      return { serial, starting: false, earlyInput: [], earlyInputBytes: 0, closed: false };
     },
     {
       open(ws: AppSocket) {
@@ -121,7 +133,13 @@ export function registerShell(router: AppRouter, service: AdbService, services: 
         const state = ws.data.state as ShellState;
         if (state.closed) return;
         if (typeof data !== "string") {
-          state.input?.write(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)).catch(() => undefined);
+          // Copy: the bytes outlive this callback (queued, or written asynchronously by Tango).
+          const bytes = new Uint8Array(data);
+          if (state.input) state.input.write(bytes).catch(() => undefined);
+          else if (state.earlyInputBytes + bytes.length <= EARLY_INPUT_LIMIT_BYTES) {
+            state.earlyInput.push(bytes);
+            state.earlyInputBytes += bytes.length;
+          }
           return;
         }
         const message = parseClientMessage(data);
@@ -131,8 +149,8 @@ export function registerShell(router: AppRouter, service: AdbService, services: 
           state.starting = true;
           void startPty(ws, state, service, message.cols, message.rows, log).catch((error: unknown) => {
             if (state.closed) return;
-            state.closed = true;
             log.warn(`${state.serial}: shell failed: ${describe(error)}`);
+            closeShell(state);
             closeWith(ws, WsClose.SESSION_FAILED, describe(error));
           });
         } else {

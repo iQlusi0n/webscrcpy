@@ -95,4 +95,37 @@ describe("ReverseTunnel", () => {
     tunnel.close();
     await expect(connect(port)).rejects.toBeDefined();
   });
+
+  test("a write larger than the socket buffer arrives complete and in order", async () => {
+    const tunnel = new ReverseTunnel("localabstract:scrcpy_partial");
+    try {
+      const peer = await connect(portOf(tunnel));
+      const socket = await tunnel.next(1000);
+      // 16 MiB cannot fit a loopback socket buffer, so the first write is partial and the adapter
+      // has to resume from the remaining slice on every drain.
+      const payload = new Uint8Array(16 * 1024 * 1024);
+      for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 31) & 0xff;
+      const allReceived = Promise.withResolvers<void>();
+      let total = 0;
+      peer.data.notify = (chunk) => {
+        total += chunk.length;
+        if (total >= payload.length) allReceived.resolve();
+      };
+      const writer = socket.writable.getWriter();
+      await writer.write(payload);
+      writer.releaseLock();
+      await allReceived.promise;
+      expect(Buffer.compare(Buffer.concat(peer.data.received), payload)).toBe(0);
+      peer.end();
+    } finally {
+      tunnel.close();
+    }
+  });
+
+  test("close() fails a caller still waiting for a connection", async () => {
+    const tunnel = new ReverseTunnel("localabstract:scrcpy_closed");
+    const waiting = tunnel.next(10_000);
+    tunnel.close();
+    await expect(waiting).rejects.toThrow(/tunnel closed/);
+  });
 });

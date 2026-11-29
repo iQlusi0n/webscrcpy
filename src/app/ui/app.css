@@ -604,11 +604,15 @@ dialog.modal-auto {
 /* ---------------------------------------------------------------- stream modal */
 
 .stream-modal-body {
+  /* the stream view sizes itself to the video's aspect ratio inside these limits:
+     the dialog's 96vw / 92vh caps minus its border and header */
+  --stream-max-width: calc(96vw - 2px);
+  --stream-max-height: calc(92vh - 56px);
   padding: 0;
   display: flex;
   flex-direction: column;
-  min-height: 300px;
-  min-width: 320px;
+  min-height: 200px;
+  min-width: 250px;
 }
 
 .stream-container {
@@ -716,18 +720,15 @@ dialog.modal-auto {
   color: var(--muted);
   font-weight: 500;
   font-size: 12px;
-  cursor: pointer;
   user-select: none;
 }
 
 .files-table th.col-check {
   width: 28px;
-  cursor: default;
 }
 
 .files-table th.col-actions {
   width: 72px;
-  cursor: default;
 }
 
 .files-table td.col-name {
@@ -744,9 +745,33 @@ dialog.modal-auto {
   height: 20px;
 }
 
-.files-table tr.dir td.col-name,
-.files-table tr.link td.col-name {
+.files-table .cell-btn {
+  background: none;
+  border: none;
+  padding: 0;
   cursor: pointer;
+  text-align: inherit;
+}
+
+.files-table .cell-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.files-table th .cell-btn {
+  display: block;
+  width: 100%;
+}
+
+.files-table td.col-name .cell-btn {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+
+.files-table td.col-name .cell-btn:hover {
+  text-decoration: underline;
 }
 
 .files-table td.col-size,
@@ -771,7 +796,8 @@ dialog.modal-auto {
   visibility: hidden;
 }
 
-.files-table tr:hover .row-actions {
+.files-table tr:hover .row-actions,
+.files-table tr:focus-within .row-actions {
   visibility: visible;
 }
 

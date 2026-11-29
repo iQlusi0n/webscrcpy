@@ -87,16 +87,26 @@ describe("PointerState action sequencing", () => {
     expect(up?.pressure).toBe(0);
   });
 
-  test("freeTouchId picks the lowest unused id in 0–9", () => {
+  test("freeTouchId picks the lowest unused id in 0–9 and reports exhaustion", () => {
     const s = new PointerState();
+    const press = (pointerId: number): bigint => {
+      const id = s.freeTouchId();
+      if (id === null) throw new Error("no free touch id");
+      s.down(pointerId, id, { x: 0, y: 0 }, 1, 0, null);
+      return id;
+    };
     expect(s.freeTouchId()).toBe(0n);
-    s.down(1, s.freeTouchId(), { x: 0, y: 0 }, 1, 0, null);
-    s.down(2, s.freeTouchId(), { x: 0, y: 0 }, 1, 0, null);
+    press(1);
+    press(2);
     expect(s.freeTouchId()).toBe(2n);
     s.up(1, null, 0);
     expect(s.freeTouchId()).toBe(0n);
-    for (let i = 10; i < 19; i++) s.down(i, s.freeTouchId(), { x: 0, y: 0 }, 1, 0, null);
+    const ids = [10, 11, 12, 13, 14, 15, 16, 17, 18].map(press);
     expect(s.size).toBe(10);
-    expect(s.freeTouchId()).toBe(0n);
+    expect(new Set([1n, ...ids]).size).toBe(10);
+    // all ten slots are down: an 11th finger must not alias one of them
+    expect(s.freeTouchId()).toBeNull();
+    s.up(14, null, 0);
+    expect(s.freeTouchId()).toBe(ids[4] ?? null);
   });
 });

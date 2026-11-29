@@ -13,6 +13,8 @@ import type { AdbStatus, AppConfig, Logger } from "../app.ts";
 const DEFAULT_SERVER_HOST = "127.0.0.1";
 const DEFAULT_SERVER_PORT = 5037;
 const START_SERVER_TIMEOUT_MS = 15_000;
+/** A hung `dumpsys` must not stall screen polling or an API request for good. */
+const SHELL_TEXT_TIMEOUT_MS = 10_000;
 
 export interface DeviceCache {
   adb?: Promise<Adb>;
@@ -93,8 +95,13 @@ export class AdbService {
     const socket = await this.client.createDeviceConnection({ serial }, `shell:${command}`);
     const decoder = new TextDecoder();
     let text = "";
+    let timedOut = false;
+    const reader = socket.readable.getReader();
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void reader.cancel().catch(() => undefined);
+    }, SHELL_TEXT_TIMEOUT_MS);
     try {
-      const reader = socket.readable.getReader();
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -102,8 +109,10 @@ export class AdbService {
       }
       text += decoder.decode();
     } finally {
+      clearTimeout(timer);
       await Promise.resolve(socket.close()).catch(() => undefined);
     }
+    if (timedOut) throw new Error(`\`${command}\` gave no result within ${SHELL_TEXT_TIMEOUT_MS / 1000} s`);
     return text;
   }
 

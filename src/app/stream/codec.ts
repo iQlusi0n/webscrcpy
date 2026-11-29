@@ -109,17 +109,55 @@ export function splitAnnexB(data: Uint8Array): Uint8Array[] {
 }
 
 /**
+ * Single-pass re-framing for the common encoder layout: every start code is exactly
+ * `00 00 00 01`, no NAL is empty and nothing needs trimming, so each start code is overwritten
+ * with the length of the NAL behind it in one copy of the packet. Returns null as soon as the
+ * packet deviates (3-byte start code, zero padding, empty NAL); the caller then takes the
+ * general path.
+ */
+function rewriteFourByteStartCodes(data: Uint8Array): Uint8Array | null {
+  const n = data.length;
+  if (n < 5 || data[0] !== 0 || data[1] !== 0 || data[2] !== 0 || data[3] !== 1 || data[n - 1] === 0) return null;
+  const out = data.slice();
+  const view = new DataView(out.buffer);
+  let nalStart = 4;
+  let i = 4;
+  while (i + 2 < n) {
+    const third = data[i + 2];
+    if (third !== undefined && third > 1) {
+      // no start code can begin at i, i+1 or i+2
+      i += 3;
+    } else if (third === 1 && data[i] === 0 && data[i + 1] === 0) {
+      // must be `x 00 | 00 00 01` with x a non-zero NAL byte: a 4-byte code after a non-empty NAL
+      if (i - 1 <= nalStart || data[i - 1] !== 0 || data[i - 2] === 0) return null;
+      view.setUint32(nalStart - 4, i - 1 - nalStart, false);
+      nalStart = i + 3;
+      i += 3;
+    } else {
+      i++;
+    }
+  }
+  if (nalStart >= n) return null;
+  view.setUint32(nalStart - 4, n - nalStart, false);
+  return out;
+}
+
+/**
  * Re-frame an Annex-B access unit as length-prefixed NAL units (u32 BE per NAL), the layout a
  * decoder configured with an avcC/hvcC `description` expects. Trailing zero bytes (before each
- * start code and at the end of the unit) are dropped. Returns `data` unchanged without start codes.
+ * start code and at the end of the unit) and empty NALs are dropped. Returns `data` unchanged
+ * without start codes.
  */
 export function annexBToLengthPrefixed(data: Uint8Array): Uint8Array {
+  const fast = rewriteFourByteStartCodes(data);
+  if (fast) return fast;
   const nalus = splitAnnexB(data);
   const tail = nalus[nalus.length - 1];
   if (!tail) return data;
   let end = tail.length;
   while (end > 0 && tail[end - 1] === 0) end--;
-  nalus[nalus.length - 1] = tail.subarray(0, end);
+  if (end === 0) nalus.pop();
+  else nalus[nalus.length - 1] = tail.subarray(0, end);
   let total = 0;
   for (const nal of nalus) total += 4 + nal.length;
   const out = new Uint8Array(total);
@@ -651,7 +689,7 @@ export function parseAv1SequenceHeader(obu: Uint8Array): Av1SequenceInfo {
   };
 }
 
-export function av1CodecString(info: Av1SequenceInfo): string {
+export function av1CodecString(info: Pick<Av1SequenceInfo, "profile" | "levelIdx" | "tier" | "bitDepth">): string {
   const level = String(info.levelIdx).padStart(2, "0");
   const tier = info.tier ? "H" : "M";
   const depth = String(info.bitDepth).padStart(2, "0");
@@ -677,6 +715,26 @@ export function buildAv1C(info: Av1SequenceInfo, sequenceHeaderObu: Uint8Array):
   return concat([head, sequenceHeaderObu]);
 }
 
+const AV1C_MARKER_VERSION = 0x81;
+
+/**
+ * Codec string from an AV1CodecConfigurationRecord (av1C), which is what Android MediaCodec sends
+ * as its config packet (4 bytes, configOBUs optional). Null when `record` is not an av1C; a raw
+ * OBU can never start with 0x81 because that sets the OBU forbidden bit.
+ */
+export function av1CodecStringFromAv1C(record: Uint8Array): string | null {
+  const [marker, profileLevel, flags] = record;
+  if (record.length < 4 || marker !== AV1C_MARKER_VERSION || profileLevel === undefined || flags === undefined) {
+    return null;
+  }
+  return av1CodecString({
+    profile: profileLevel >> 5,
+    levelIdx: profileLevel & 0x1f,
+    tier: flags >> 7,
+    bitDepth: flags & 0x20 ? 12 : flags & 0x40 ? 10 : 8,
+  });
+}
+
 // ---------------------------------------------------------------- VideoDecoderConfig
 
 export interface DecoderConfig {
@@ -699,6 +757,8 @@ export function buildConfiglessConfig(codec: VideoCodec, width: number, height: 
 /**
  * Decoder config from a scrcpy config packet. Returns null when the packet carries nothing
  * usable (not parameter sets); VP8/VP9 always return null — use `buildConfiglessConfig`.
+ * For AV1 the packet may be an av1C record or any OBU buffer holding a sequence header (a
+ * keyframe included).
  */
 export function buildConfigFromPacket(
   codec: VideoCodec,
@@ -747,6 +807,18 @@ export function buildConfigFromPacket(
       };
     }
     case "av1": {
+      const fromRecord = av1CodecStringFromAv1C(packet);
+      if (fromRecord !== null) {
+        return {
+          config: {
+            codec: fromRecord,
+            codedWidth: sessionWidth,
+            codedHeight: sessionHeight,
+            description: packet.slice(),
+            optimizeForLatency: true,
+          },
+        };
+      }
       const obu = findSequenceHeaderObu(packet);
       if (!obu) return null;
       const info = parseAv1SequenceHeader(obu);

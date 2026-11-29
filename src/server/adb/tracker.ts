@@ -8,6 +8,7 @@ import type { AdbServerClient } from "@yume-chan/adb";
 import type { AppRouter, AppServices, AppSocket, Logger } from "../app.ts";
 import { parseWmDensity, parseWmSize } from "./probe.ts";
 import { type AdbService, describe } from "./service.ts";
+import { LiveSockets } from "./ws.ts";
 
 const EMIT_THROTTLE_MS = 300;
 const SCREEN_POLL_MS = 5_000;
@@ -44,7 +45,8 @@ export function parseDeviceDetails(output: string): DeviceDetails {
     parts;
   const sdk = Number.parseInt(sdkText ?? "", 10);
   const details: DeviceDetails = { kind: classifyKind(characteristics, leanback, sizeOut, densityOut) };
-  if (manufacturer) details.manufacturer = manufacturer;
+  // AOSP and emulator builds report the literal placeholder "unknown"
+  if (manufacturer && manufacturer.toLowerCase() !== "unknown") details.manufacturer = manufacturer;
   if (model) details.model = model;
   if (release) details.androidVersion = release;
   if (Number.isFinite(sdk) && sdk > 0) details.sdk = sdk;
@@ -272,8 +274,11 @@ export class DeviceTracker {
 }
 
 export function registerDevicesWs(router: AppRouter, tracker: DeviceTracker, services: AppServices): void {
+  // nothing to release device-side; tracked so shutdown closes them with GOING_AWAY like the other routes
+  const live = new LiveSockets(services, () => undefined);
   router.ws("/ws/devices", "auth", () => undefined, {
     open(ws: AppSocket) {
+      live.add(ws);
       const withLabel = (device: DeviceDescriptor): DeviceDescriptor => {
         const label = services.labels()[device.serial];
         return label === undefined ? { ...device } : { ...device, label };
@@ -289,6 +294,7 @@ export function registerDevicesWs(router: AppRouter, tracker: DeviceTracker, ser
     },
     message() {},
     close(ws: AppSocket) {
+      live.delete(ws);
       const unsubscribe = ws.data.state as (() => void) | undefined;
       unsubscribe?.();
     },

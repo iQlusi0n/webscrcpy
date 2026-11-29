@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { ControlMsg, INJECT_TEXT_MAX_LENGTH } from "@common/scrcpy.ts";
 import { DROP_TARGET_DIR, dropTargetPath } from "../../src/app/stream/dropPush.ts";
 import { dpadKeyForWheel } from "../../src/app/stream/input/dpad.ts";
 import { AndroidKey } from "../../src/app/stream/input/keycodes.ts";
 import { mirrorPoint } from "../../src/app/stream/input/pointerState.ts";
-import { textForKey } from "../../src/app/stream/input/text.ts";
+import { textForKey, typeText } from "../../src/app/stream/input/text.ts";
 import { mapToDevice, wheelToScroll } from "../../src/app/stream/input/touch.ts";
 import {
   CODE_TO_HID_USAGE,
@@ -68,6 +69,18 @@ describe("text vs keycode path", () => {
     expect(textForKey(ev("Digit2", "é"))).toBe("é");
     expect(textForKey(ev("BracketLeft", "ü"))).toBe("ü");
   });
+  test("a shifted glyph that arrives without Shift is text, since the keycode alone would type the base glyph", () => {
+    expect(textForKey(ev("KeyH", "H"))).toBe("H"); // on-screen keyboard, remapper, automation
+    expect(textForKey(ev("Digit1", "!"))).toBe("!");
+    expect(textForKey(ev("KeyH", "h", { shiftKey: true }))).toBe("h");
+    expect(textForKey(ev("KeyH", "H", { shiftKey: true }))).toBeNull();
+  });
+  test("caps lock shifts letters only", () => {
+    const caps = { getModifierState: (m: string) => m === "CapsLock" };
+    expect(textForKey(ev("KeyH", "H", caps))).toBeNull();
+    expect(textForKey(ev("KeyH", "h", { ...caps, shiftKey: true }))).toBeNull();
+    expect(textForKey(ev("Digit1", "1", caps))).toBeNull();
+  });
   test("shortcuts never become text", () => {
     expect(textForKey(ev("KeyQ", "a", { ctrlKey: true }))).toBeNull();
   });
@@ -75,6 +88,30 @@ describe("text vs keycode path", () => {
     const altGr = { ctrlKey: true, altKey: true, getModifierState: (m: string) => m === "AltGraph" };
     expect(textForKey(ev("KeyQ", "@", altGr))).toBe("@");
     expect(textForKey(ev("KeyE", "€", altGr))).toBe("€");
+  });
+
+  test("typeText injects text scrcpy can synthesise and pastes anything else in ONE clipboard operation", () => {
+    const decoder = new TextDecoder();
+    // INJECT_TEXT: type, u32 length, text. SET_CLIPBOARD: type, u64 sequence, paste flag, u32 length, text.
+    const describeMessage = (m: Uint8Array): string =>
+      m[0] === ControlMsg.INJECT_TEXT
+        ? `text:${decoder.decode(m.subarray(5))}`
+        : `paste${m[9]}:${decoder.decode(m.subarray(14))}`;
+    const typed = (text: string): string[] => {
+      const sent: Uint8Array[] = [];
+      typeText((bytes) => sent.push(bytes), text);
+      return sent.map(describeMessage);
+    };
+    expect(typed("aéñ")).toEqual(["text:aéñ"]);
+    // two pastes in a row race on the device (measured: "€日本" then "😀" arrived as "😀😀")
+    expect(typed("aé€日本ñ😀z")).toEqual(["paste1:aé€日本ñ😀z"]);
+  });
+
+  test("typeText keeps every INJECT_TEXT message within the 300-byte limit", () => {
+    const sent: Uint8Array[] = [];
+    typeText((bytes) => sent.push(bytes), "é".repeat(400));
+    expect(sent.every((m) => m[0] === ControlMsg.INJECT_TEXT && m.length - 5 <= INJECT_TEXT_MAX_LENGTH)).toBe(true);
+    expect(sent.reduce((total, m) => total + (m.length - 5), 0)).toBe(800);
   });
 });
 

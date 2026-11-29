@@ -64,6 +64,8 @@ export class Modal {
   /** true from the moment close() is entered, even before the children are torn down */
   protected closeStarted = false;
   private closeTimer: number | undefined;
+  /** the last element focused inside the dialog, to put focus back after a vetoed native close */
+  private lastFocus: HTMLElement | null = null;
   private readonly onNativeClose = () => {
     if (this.closeStarted) return;
     if (this.canNativeClose()) {
@@ -71,8 +73,12 @@ export class Modal {
       return;
     }
     // The platform closed us (e.g. Chromium's close watcher on a repeated Escape) but the subclass
-    // vetoes: re-open rather than tearing down a live session.
-    if (this.dialog.isConnected && !this.dialog.open) this.dialog.showModal();
+    // vetoes: re-open rather than tearing down a live session. showModal() focuses the first
+    // control (the ×), so put focus back where the user was.
+    if (!this.dialog.isConnected || this.dialog.open) return;
+    const focused = this.lastFocus;
+    this.dialog.showModal();
+    if (focused && this.dialog.contains(focused)) focused.focus();
   };
 
   constructor(opts: ModalOptions) {
@@ -95,8 +101,14 @@ export class Modal {
 
     this.dialog.append(header, this.body, this.footer);
     this.dialog.addEventListener("cancel", (ev) => {
+      // Chromium sends a non-cancelable `cancel` for a repeated Escape and then closes the dialog
+      // whatever we do; that close is onNativeClose's to judge, so do not also run the Escape action.
+      if (!ev.cancelable) return;
       ev.preventDefault();
       this.onEscape();
+    });
+    this.dialog.addEventListener("focusin", (ev) => {
+      if (ev.target instanceof HTMLElement) this.lastFocus = ev.target;
     });
     this.dialog.addEventListener("click", (ev) => {
       if (ev.target === this.dialog) this.onBackdrop();

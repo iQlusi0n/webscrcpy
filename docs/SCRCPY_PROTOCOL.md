@@ -134,8 +134,8 @@ Flag bits in `ptsAndFlags` (`Streamer.java`):
 
 | Bit | Mask | Meaning |
 |---|---|---|
-| 63 | `0x8000000000000000` | **session packet** — only ever set in the 12-byte session packet above; a media packet never has it. Since both start with 8 bytes, read 8 bytes, test bit 63: set → the remaining 4 bytes you already have are width-high... no: set → the 12 bytes are `flags(4) width(4) height(4)`; clear → `pts(8)` then read `size(4)`. |
-| 62 | `0x4000000000000000` | **config packet** (`BUFFER_FLAG_CODEC_CONFIG`): SPS/PPS/VPS, AV1 sequence header, Opus/FLAC header. PTS field is otherwise 0. |
+| 63 | `0x8000000000000000` | **session packet** — only ever set in the 12-byte session packet above; a media packet never has it. Both kinds are 12 bytes: read 12, test bit 63 of the first 8. Set → the 12 bytes are `flags(4) width(4) height(4)` and nothing follows. Clear → they are `pts+flags(8) size(4)` and `size` payload bytes follow. |
+| 62 | `0x4000000000000000` | **config packet** (`BUFFER_FLAG_CODEC_CONFIG`): SPS/PPS/VPS, AV1 `av1C` record, Opus/FLAC header. PTS field is otherwise 0. |
 | 61 | `0x2000000000000000` | **key frame** (`BUFFER_FLAG_KEY_FRAME`). |
 | 0–60 | `0x1FFFFFFFFFFFFFFF` | PTS in microseconds (`presentationTimeUs`). |
 
@@ -145,6 +145,8 @@ Config-packet payload fixes applied **server-side** before sending (so the clien
 - **Opus**: Android's CSD is `AOPUSHDR` + u64 LE length + `OpusHead...` (+ `AOPUSDLY`, `AOPUSPRL` sections); the server strips to the 19-byte `OpusHead` slice.
 - **FLAC**: strips the `fLaC` marker + 4-byte BE length, sends the STREAMINFO block only.
 - H.264/H.265/AV1: sent as-is (Annex-B SPS/PPS for H.26x). WebCodecs needs these converted to `avcC`/`hvcC` `description`, or fed in-band with `avc1`-style config; the incumbent builds `description` from the config packet once per configure.
+- AV1, measured on Android 14: the config packet is MediaCodec's `csd-0`, a 4-byte `av1C` record (`81 05 0c 00` = profile 0, level 2.1, Main tier, 8-bit), **not** a sequence-header OBU. The sequence header arrives in-band with the first keyframe.
+- H.265 on software encoders: when the encoder rejects the requested size the server logs `Capture/encoding error`, applies "video encoder constraints" and continues at a smaller size; the client must follow the size in the new config/session, not the one it asked for.
 
 Frames are only produced when the screen changes (`KEY_REPEAT_PREVIOUS_FRAME_AFTER` mitigates); a static screen means **no packets**, not zero-length ones.
 
@@ -159,7 +161,7 @@ Every message starts with a 1-byte type. Serialization from `control_msg.c`:
 | Type | Name | Payload layout | Size |
 |---|---|---|---|
 | 0 | `INJECT_KEYCODE` | `u8 action; u32 keycode; u32 repeat; u32 metastate` | 14 |
-| 1 | `INJECT_TEXT` | `u32 len; utf8[len]` (len ≤ 300) | 5+len |
+| 1 | `INJECT_TEXT` | `u32 len; utf8[len]` (len ≤ 300). Each char becomes key events via the virtual `KeyCharacterMap`: ASCII and the dead-key compositions in `KeyComposition.java` work; anything else (`€`, CJK, emoji) is dropped with `Could not inject char` and no error to the client. | 5+len |
 | 2 | `INJECT_TOUCH_EVENT` | `u8 action; u64 pointerId; u32 x; u32 y; u16 screenW; u16 screenH; u16 pressure(u16fp); u32 actionButton; u32 buttons` | 32 |
 | 3 | `INJECT_SCROLL_EVENT` | `u32 x; u32 y; u16 screenW; u16 screenH; i16 hscroll(i16fp); i16 vscroll(i16fp); u32 buttons` | 21 |
 | 4 | `BACK_OR_SCREEN_ON` | `u8 action` (BACK key action; screen turns on only on DOWN) | 2 |

@@ -34,6 +34,7 @@ src/server/        Bun server
     ws.ts              close-with-reason (≤123 B), drain waiter, LiveSockets + shutdown hook
 src/app/           browser (vanilla TS, no framework)
   index.ts api.ts    bootstrap, theme first-paint, typed fetch wrapper
+  filesClient.ts     /ws/files client pieces shared by the files modal and drop-push (upload ack window)
   stream/            the stream engine; `startStream(opts): StreamHandle` is its only public surface
     types.ts           slice boundary (StreamOptions / StreamHandle / StreamStats)
     demuxer.ts         WebSocket, channel strip, header parse, device-message reassembly
@@ -44,6 +45,7 @@ src/app/           browser (vanilla TS, no framework)
     toolbar.ts stats.ts dropPush.ts
   ui/                home, device cards/list, modals (configure/stream/shell/files/settings), login
 tests/             bun test; pure units only — no device, no network except tests/adb/tunnel (loopback)
+scripts/           build; smoke-device.ts = `bun run smoke`, the device-path check against a running server
 assets/scrcpy-server   v5.0 jar, SHA-256 verified against Genymobile's signed SHA256SUMS.txt
 contrib/systemd/   example units; Dockerfile + docker-compose.yml at root
 ```
@@ -81,6 +83,11 @@ Invariants worth knowing before touching this path:
 - Congestion: never shed config packets; resume only at a keyframe after one `RESET_VIDEO`.
 - Reverse tunnel binds loopback only; `tunnelForward` is forced when `ADB_SERVER` is remote (reverse terminates at the adb *server's* loopback).
 - Every `release()`/`stop()`/`end()` is idempotent and runs the full teardown; `onError` xor `onDisconnect` fires exactly once.
+- The AV1 config packet is a 4-byte `av1C` record (MediaCodec `csd-0`), not a sequence-header OBU; the codec string comes from it, with the first keyframe's sequence header as fallback.
+- Typed text: a keycode is used only when the event's own modifiers reproduce `event.key` on a US layout; otherwise the character is sent. scrcpy silently drops what it cannot synthesise (anything but ASCII and its dead-key compositions), so such text goes out as **one** `SET_CLIPBOARD` paste. Never split one text across several pastes or mix paste with `INJECT_TEXT`: the device injects the paste key asynchronously and they race.
+- Uploads are flow-controlled by the protocol, not by backpressure (Bun does not await async `message` handlers): the client keeps at most `FILES_PUSH_WINDOW` unacknowledged bytes in flight and the server fails a push that exceeds twice that.
+- Process policy: an unhandled rejection is logged and the server keeps running (one device socket must not take every session down); an uncaught exception exits 1 for the service manager to restart. Shutdown runs the hooks (device teardown, `GOING_AWAY` closes, DB backup) **before** force-closing sockets.
+- The stream view sizes itself: the video area is the largest box with the picture's aspect ratio inside the host's `--stream-max-width`/`--stream-max-height` (set by the modal; default the viewport), from `--video-width`/`--video-height` that `video.ts` publishes on every size change. The host must not size it from its own content (the modal title once decided how large the picture was).
 
 ## 4. Security invariants
 
@@ -96,13 +103,17 @@ Order on every request: `//` in path → 404 · Host allowlist → Origin==Host 
 - Browser code (`src/app`, `src/common`) imports Web APIs only; `node:`/`bun:` are server-side.
 - Biome: 2-space, double quotes, 120 cols, `useImportType`, no unused imports/variables. Suppress a rule only with a reason comment on the exact line (see `scrcpy.ts` FourCC table, `[hidden] !important`).
 - Logging to stdout/stderr only (`<ISO> [tag] [LEVEL] msg`); systemd/docker own files and rotation.
-- Tests: pure units for protocol/state machines/validators. Don't pin wording or wiring. Anything needing a device is a smoke step, not a test.
+- Tests: pure units for protocol/state machines/validators. Don't pin wording or wiring. Anything needing a device is a smoke step (`scripts/smoke-device.ts`), not a test.
 
-## 6. Verification status (as of the last review pass)
+## 6. Verification status
 
-**Verified against reality**: control-message encoders byte-exact vs scrcpy's `test_control_msg_serialize.c`; device-message reassembly; every HTTP security layer, auth mode transitions, lockout, socket revocation (4401), shutdown hooks + DB backup — all exercised against the compiled binary with a live adb daemon; UI login/home/settings/theme in headless Chromium with zero console errors.
+**Verified by unit tests / compiled binary**: control-message encoders byte-exact vs scrcpy's `test_control_msg_serialize.c`; device-message reassembly; every HTTP security layer, auth mode transitions, lockout, socket revocation (4401), shutdown hooks + DB backup.
 
-**Unverified — no Android device was available**: the entire device path. First live test should confirm, in order: device appears via `track-devices` → probe returns encoders → stream shows picture within ~2 s (if not: check `[stream]` log for config packet, then Annex-B reframing) → tap lands where clicked after a rotation → two-finger pinch works → shell prompt → file list of `/sdcard` → upload/download → UHID pointer lock → clipboard both ways → audio.
+**Verified on an Android 14 emulator** (AOSP x86_64, software encoders), in both reverse- and forward-tunnel mode, with `bun run smoke` (16 steps: probe, stream, control, multi-touch, rotation, keys, teardown, concurrent viewers, aborted setups, audio packets, all five video codecs, shell, files, power) and by hand in headless Chromium: H.264/AV1/VP8/VP9 decode to the canvas, click and typed text reach the device, shell modal, files modal (symlinked directories, upload, download, delete, 160 MiB upload with flat server memory), reconnect after a server restart, SIGTERM with a live stream (`1001` to clients, reverse rule removed, no scrcpy process left).
+
+**Still unverified**: a physical phone over USB (OEM encoders, vendor quirks, Android below 14); H.265 decoding in a browser (the `hvcC` record is structure-checked only; the test browser has no HEVC decoder); audible audio playback (Opus packets arrive, the worklet path was not listened to); UHID keyboard/mouse and pointer lock; drag-and-drop push; clipboard through real browser permission prompts; wireless `adb connect`.
+
+Run `bun run smoke --url http://127.0.0.1:8000` against a running server with a device attached after any change under `src/server/adb/` or `src/app/stream/`. It reuses the browser's own parsers on the server's real output, so it catches server/client disagreements unit tests cannot. Any emulator works: `sdkmanager "emulator" "platform-tools" "system-images;android-34;default;x86_64"`, `avdmanager create avd`, `emulator -no-window`.
 
 ## 7. How to extend
 

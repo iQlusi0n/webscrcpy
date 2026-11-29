@@ -93,13 +93,14 @@ class TcpTunnelSocket implements AdbSocket {
     let offset = 0;
     while (offset < chunk.byteLength) {
       if (this.ended || this.socket.readyState !== 1) throw new Error("tunnel socket closed");
-      const written = this.socket.write(chunk, offset);
+      // Bun takes (data, byteOffset, byteLength); without the length a non-zero offset throws.
+      const written = this.socket.write(chunk, offset, chunk.byteLength - offset);
       if (written < 0) throw new Error("tunnel socket write failed");
       offset += written;
       if (offset < chunk.byteLength) {
-        await new Promise<void>((resolve, reject) => {
-          this.drainWaiter = { resolve, reject };
-        });
+        const { promise, resolve, reject } = Promise.withResolvers<void>();
+        this.drainWaiter = { resolve, reject };
+        await promise;
       }
     }
   }
@@ -109,7 +110,7 @@ class TcpTunnelSocket implements AdbSocket {
 export class ReverseTunnel {
   private readonly listener: Bun.TCPSocketListener<TcpTunnelSocket | undefined>;
   private readonly queue: AdbSocket[] = [];
-  private readonly waiters: ((socket: AdbSocket) => void)[] = [];
+  private readonly waiters: { resolve(socket: AdbSocket): void; reject(error: Error): void }[] = [];
   private stopped = false;
 
   constructor(readonly deviceAddress: string) {
@@ -137,30 +138,38 @@ export class ReverseTunnel {
     return `tcp:${this.listener.port}`;
   }
 
-  /** Next accepted socket in arrival order; rejects after `timeoutMs`. */
+  /** Next accepted socket in arrival order; rejects after `timeoutMs` or when the tunnel closes. */
   next(timeoutMs: number): Promise<AdbSocket> {
     const ready = this.queue.shift();
     if (ready) return Promise.resolve(ready);
-    return new Promise<AdbSocket>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const index = this.waiters.indexOf(settle);
-        if (index !== -1) this.waiters.splice(index, 1);
-        reject(new Error(`scrcpy-server did not connect within ${timeoutMs / 1000} s`));
-      }, timeoutMs);
-      const settle = (socket: AdbSocket): void => {
+    if (this.stopped) return Promise.reject(new Error("tunnel closed"));
+    const { promise, resolve, reject } = Promise.withResolvers<AdbSocket>();
+    const waiter = {
+      resolve: (socket: AdbSocket): void => {
         clearTimeout(timer);
         resolve(socket);
-      };
-      this.waiters.push(settle);
-    });
+      },
+      reject: (error: Error): void => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    };
+    const timer = setTimeout(() => {
+      const index = this.waiters.indexOf(waiter);
+      if (index !== -1) this.waiters.splice(index, 1);
+      reject(new Error(`scrcpy-server did not connect within ${timeoutMs / 1000} s`));
+    }, timeoutMs);
+    this.waiters.push(waiter);
+    return promise;
   }
 
-  /** Stop accepting and close anything nobody took out of the queue. */
+  /** Stop accepting, close anything nobody took out of the queue, and fail anyone still waiting. */
   close(): void {
     if (this.stopped) return;
     this.stopped = true;
     this.listener.stop();
     for (const socket of this.queue.splice(0)) void Promise.resolve(socket.close()).catch(() => undefined);
+    for (const waiter of this.waiters.splice(0)) waiter.reject(new Error("tunnel closed"));
   }
 
   private push(socket: AdbSocket): void {
@@ -169,7 +178,7 @@ export class ReverseTunnel {
       return;
     }
     const waiter = this.waiters.shift();
-    if (waiter) waiter(socket);
+    if (waiter) waiter.resolve(socket);
     else this.queue.push(socket);
   }
 }

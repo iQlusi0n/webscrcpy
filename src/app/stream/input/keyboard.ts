@@ -4,9 +4,9 @@
  * go through INJECT_TEXT instead (text.ts).
  */
 import { KeyAction } from "@common/scrcpy.ts";
-import { injectKeycode, injectText } from "../control.ts";
+import { injectKeycode } from "../control.ts";
 import { CODE_TO_KEYCODE, metaStateOf } from "./keycodes.ts";
-import { isTextEntry, type SendControl, textForKey } from "./text.ts";
+import { isTextEntry, type SendControl, textForKey, typeText } from "./text.ts";
 
 export interface KeyboardInputOptions {
   send: SendControl;
@@ -57,7 +57,6 @@ export class KeyboardInput {
       document.removeEventListener("keyup", this.onKeyUp);
       window.removeEventListener("blur", this.onBlur);
       this.releaseHeld();
-      this.textCodes.clear();
     }
   }
 
@@ -74,11 +73,15 @@ export class KeyboardInput {
     return this.container.contains(active) && !isTextEntry(active);
   }
 
-  /** UP for every keycode still down (window blur, disable): Alt+Tab must not leave ALT held. */
+  /**
+   * UP for every keycode still down (window blur, disable): Alt+Tab must not leave ALT held.
+   * Text-path codes are forgotten too, or the keyup of a later keycode press would be swallowed.
+   */
   private releaseHeld(): void {
     for (const keycode of this.held.values()) this.send(injectKeycode(KeyAction.UP, keycode, 0, 0));
     this.held.clear();
     this.repeats.clear();
+    this.textCodes.clear();
   }
 
   private handle(e: KeyboardEvent, down: boolean): void {
@@ -93,7 +96,7 @@ export class KeyboardInput {
     if (down) {
       const text = textForKey(e);
       if (text !== null) {
-        this.send(injectText(text));
+        typeText(this.send, text);
         this.textCodes.add(e.code);
         e.preventDefault();
         return;

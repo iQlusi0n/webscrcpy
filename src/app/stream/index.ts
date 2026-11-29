@@ -98,6 +98,7 @@ class StreamSession implements StreamHandle {
   private readonly overlay: HTMLCanvasElement;
   private readonly statsCanvas: HTMLCanvasElement;
   private readonly lockedBanner: HTMLElement;
+  private readonly decodeBanner: HTMLElement;
   private readonly toolbar: Toolbar;
   private readonly video: VideoRenderer;
   private readonly statsOverlay: StatsOverlay;
@@ -151,7 +152,12 @@ class StreamSession implements StreamHandle {
     this.lockedBanner.className = "stream-locked-banner";
     this.lockedBanner.textContent = "Device is locked — unlock it to see the screen";
     this.lockedBanner.hidden = true;
-    this.videoArea.append(this.stack, this.lockedBanner);
+    this.decodeBanner = document.createElement("div");
+    this.decodeBanner.className = "stream-locked-banner stream-decode-banner";
+    this.decodeBanner.textContent =
+      "This browser could not decode the video codec — pick another codec in Configure, or press Refresh";
+    this.decodeBanner.hidden = true;
+    this.videoArea.append(this.stack, this.lockedBanner, this.decodeBanner);
 
     const dpadDefault = opts.dpadMode ?? opts.deviceKind === "tv";
     this.toolbar = new Toolbar(
@@ -175,13 +181,16 @@ class StreamSession implements StreamHandle {
       container: this.videoArea,
       stack: this.stack,
       requestReset: () => this.send(resetVideo()),
+      onDecodeFailure: (failed) => {
+        this.decodeBanner.hidden = !failed;
+      },
     });
     this.statsOverlay = new StatsOverlay(this.statsCanvas);
     const send = (bytes: Uint8Array): void => this.send(bytes);
     this.touch = new TouchInput({ send, canvas: this.canvas, overlay: this.overlay, screen: this.video.screenInfo });
     this.dpad = new DpadInput(send, this.canvas);
     this.keyboard = new KeyboardInput({ send, container: this.root, canvas: this.canvas });
-    this.uhid = new UhidInput(send, this.canvas);
+    this.uhid = new UhidInput(send, this.canvas, () => this.isConnected);
     this.clipboard = new ClipboardSync(send, this.videoArea);
     this.dropPush = new DropPush(this.serial, this.videoArea);
     this.canvas.addEventListener("pointerdown", () => this.videoArea.focus({ preventScroll: true }));
@@ -199,8 +208,9 @@ class StreamSession implements StreamHandle {
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
-    this.demuxer?.close();
+    // teardown releases held pointers and keys; those UPs need the socket still open
     this.teardown();
+    this.demuxer?.close();
     this.root.remove();
     this.end({ kind: "normal" });
   }
@@ -316,7 +326,8 @@ class StreamSession implements StreamHandle {
         }
       });
     }
-    // a new scrcpy-server has no UHID devices yet (refresh, or toggled on before the socket existed)
+    // a new scrcpy-server has no UHID devices yet (refresh, or toggled on before METADATA, when
+    // UhidInput only records the intent)
     if (this.uhid.isEnabled) this.uhid.recreateDevices();
     clearInterval(this.tick);
     this.tick = window.setInterval(() => this.onTick(), 1000);

@@ -51,8 +51,11 @@ export class DeviceList {
     this.ws = ws;
     let opened = false;
     ws.addEventListener("open", () => {
+      if (this.ws !== ws) return;
       opened = true;
       this.attempts = 0;
+      // An accepted upgrade proves the reload worked; only consecutive refusals count towards the cap.
+      sessionStorage.removeItem(RELOAD_STORAGE_KEY);
       this.setAdbBanner(this.adbError);
     });
     ws.addEventListener("message", (ev) => {
@@ -92,7 +95,9 @@ export class DeviceList {
       return; // server down; the reconnect loop keeps trying
     }
     if (this.stopped) return;
-    if (cfg.auth.mode === "password" && !cfg.auth.loggedIn) {
+    // Logged out, or a password was set/removed from another tab: the header and login state this
+    // page was built with are stale, so rebuild from the fresh config.
+    if ((cfg.auth.mode === "password" && !cfg.auth.loggedIn) || cfg.auth.mode !== this.ctx.config.auth.mode) {
       this.stop();
       this.ctx.config = cfg;
       this.ctx.restart();
@@ -101,8 +106,7 @@ export class DeviceList {
     if (!shouldReload(close, true)) return;
     const stamps = recordReload(parseReloadStamps(sessionStorage.getItem(RELOAD_STORAGE_KEY)), Date.now());
     if (!stamps) {
-      clearTimeout(this.reconnectTimer);
-      this.stopped = true;
+      this.stop(); // also closes a socket the reconnect timer may already have started
       this.setAdbBanner(
         "the server keeps refusing the device list connection; check the reverse proxy forwards Host and Origin unchanged, then reload the page",
         "error",

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { FilesResponse } from "@common/protocol.ts";
+import { FILES_BINARY_PREFIX, FILES_CHUNK_SIZE, FILES_PUSH_WINDOW, type FilesResponse } from "@common/protocol.ts";
 import type { AdbSync, AdbSyncStat } from "@yume-chan/adb";
 import { registerFiles } from "../../src/server/adb/files.ts";
 import type { AdbService } from "../../src/server/adb/service.ts";
@@ -27,7 +27,7 @@ interface FakeSync {
   sync: AdbSync;
   disposed: number;
   lstatCalls: string[];
-  lstatResults: (AdbSyncStat | Error)[];
+  lstatResults: (AdbSyncStat | Error | Promise<AdbSyncStat>)[];
   writeCalls: number;
   writeDone: Deferred<void>;
 }
@@ -65,6 +65,8 @@ interface Harness {
   /** resolve to let `getAdb` complete */
   gate: Deferred<void>;
   send(request: object): Promise<void>;
+  /** one binary push frame of `length` payload bytes for request `id` */
+  binary(id: number, length: number): Promise<void>;
   flush(): Promise<void>;
 }
 
@@ -118,6 +120,12 @@ function harness(): Harness {
     gate,
     async send(request) {
       await handlers.message(ws, JSON.stringify(request));
+      await flush();
+    },
+    async binary(id, length) {
+      const frame = Buffer.alloc(FILES_BINARY_PREFIX + length);
+      frame.writeUInt32LE(id, 0);
+      await handlers.message(ws, frame);
       await flush();
     },
     flush,
@@ -178,5 +186,39 @@ describe("/ws/files sync lifecycle", () => {
     await h.send({ id: 5, op: "stat", path: "/sdcard/a" });
     expect(h.syncs).toHaveLength(2);
     expect(h.sent.at(-1)).toMatchObject({ id: 5, type: "stat" });
+  });
+
+  test("an operation queued behind a cancelled transfer is failed instead of hanging", async () => {
+    const h = harness();
+    h.gate.resolve();
+    await h.send({ id: 4, op: "push", path: "/sdcard/up.bin", size: 10 });
+    const first = h.syncs[0];
+    if (!first) throw new Error("no sync");
+    // the stat waits on the sync socket the push is holding; its lstat never answers
+    first.lstatResults.push(new Promise<AdbSyncStat>(() => undefined));
+    await h.send({ id: 5, op: "stat", path: "/sdcard/a" });
+    expect(h.sent.filter((m) => m.id === 5)).toEqual([]);
+
+    await h.send({ id: 4, op: "cancel" });
+    expect(h.sent.filter((m) => m.id === 5)).toMatchObject([{ id: 5, type: "error" }]);
+
+    // the id is free again and runs on a fresh socket
+    await h.send({ id: 5, op: "stat", path: "/sdcard/a" });
+    expect(h.syncs).toHaveLength(2);
+    expect(h.sent.at(-1)).toMatchObject({ id: 5, type: "stat" });
+  });
+
+  test("an uploader that ignores the ack window is failed, not buffered without bound", async () => {
+    const h = harness();
+    h.gate.resolve();
+    await h.send({ id: 6, op: "push", path: "/sdcard/big.bin", size: 64 * 1024 * 1024 });
+    expect(h.sent.at(-1)).toEqual({ id: 6, type: "ready" });
+    // the fake device never reads, so nothing is ever acknowledged
+    const frames = (2 * FILES_PUSH_WINDOW) / FILES_CHUNK_SIZE;
+    for (let i = 0; i < frames; i += 1) await h.binary(6, FILES_CHUNK_SIZE);
+    expect(h.sent.filter((m) => m.type === "error")).toEqual([]);
+    await h.binary(6, FILES_CHUNK_SIZE);
+    expect(h.sent.at(-1)).toMatchObject({ id: 6, type: "error" });
+    expect(h.syncs[0]?.disposed).toBe(1);
   });
 });

@@ -91,13 +91,16 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     mainLog.info(`${signal} received, shutting down`);
-    server.stop(true);
-    // Let modules finish socket cleanup (adb reverse removal, pty kills) before the process goes away.
+    // Stop accepting, but keep live sockets: the hooks need them open to release device-side state
+    // (adb reverse rules, scrcpy-server, PTYs) and to send GOING_AWAY. Forcing the stop first
+    // closes every socket with 1006 and leaves the hooks nothing to do.
+    void server.stop();
     const hooks = Promise.allSettled(shutdownHooks.map((hook) => Promise.resolve().then(hook)));
     const cap = new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), SHUTDOWN_HOOKS_CAP_MS));
     const outcome = await Promise.race([hooks, cap]);
     if (outcome === "timeout") mainLog.warn(`shutdown hooks still running after ${SHUTDOWN_HOOKS_CAP_MS} ms`);
     else for (const r of outcome) if (r.status === "rejected") mainLog.error("shutdown hook failed", r.reason);
+    void server.stop(true);
     try {
       backupDatabase(db, dbPath, join(config.dataRoot, DB_BACKUP_FILE_NAME));
     } catch (err) {
@@ -108,6 +111,14 @@ async function main(): Promise<void> {
   };
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
   process.on("SIGINT", () => void shutdown("SIGINT"));
+  // A long-lived server must not die because some library promise rejected unobserved (Bun's
+  // default); log it and keep serving. A thrown exception leaves unknown state: log, exit, and let
+  // the service manager restart us.
+  process.on("unhandledRejection", (reason) => mainLog.error("unhandled promise rejection", reason));
+  process.on("uncaughtException", (error) => {
+    mainLog.error("uncaught exception", error);
+    process.exit(1);
+  });
 }
 
 if (process.argv.includes("--healthcheck")) {

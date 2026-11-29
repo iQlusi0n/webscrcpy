@@ -1,6 +1,6 @@
-import type { DeviceDescriptor, FileEntry, FilesPushEnd, FilesRequest, FilesResponse } from "@common/protocol.ts";
-import { FILES_BINARY_PREFIX, FILES_CHUNK_SIZE } from "@common/protocol.ts";
-import { api, errorMessage, wsUrl } from "../api.ts";
+import type { DeviceDescriptor, FileEntry } from "@common/protocol.ts";
+import { api, errorMessage } from "../api.ts";
+import { FilesClient, opensAsDirectory } from "../filesClient.ts";
 import { ConfirmModal } from "./confirm.ts";
 import { deviceDisplayName } from "./deviceCard.ts";
 import { type IconName, icon } from "./icons.ts";
@@ -8,8 +8,13 @@ import { button, iconButton, Modal } from "./modal.ts";
 
 const START_PATH = "/sdcard";
 const FALLBACK_PATH = "/data/local/tmp";
-/** Pause sending push chunks while this many bytes sit in the socket buffer. */
-const PUSH_HIGH_WATER = 1 << 20;
+/** Above this a pull is streamed to disk when the browser can, instead of being held in a Blob. */
+const STREAM_TO_DISK_MIN = 64 * 1024 * 1024;
+
+/** Chromium's File System Access entry point; absent in other browsers and on insecure origins. */
+interface SaveFilePickerHost {
+  showSaveFilePicker?(options: { suggestedName: string }): Promise<FileSystemFileHandle>;
+}
 
 const EXT_ICON: Record<string, IconName> = {
   jpg: "image",
@@ -46,7 +51,7 @@ const EXT_ICON: Record<string, IconName> = {
 };
 
 function iconFor(entry: FileEntry): IconName {
-  if (entry.isDir) return "folder";
+  if (opensAsDirectory(entry)) return "folder";
   const dot = entry.name.lastIndexOf(".");
   if (dot < 0) return "file";
   return EXT_ICON[entry.name.slice(dot + 1).toLowerCase()] ?? "file";
@@ -75,194 +80,10 @@ function joinPath(dir: string, name: string): string {
 
 type SortKey = "name" | "size" | "mtime";
 
-type Pending = {
-  onText(msg: FilesResponse): void;
-  onBinary?(chunk: Uint8Array): void;
-};
-
-/** Request/response multiplexer over /ws/files. */
-class FilesClient {
-  private ws: WebSocket | null = null;
-  private nextId = 1;
-  private readonly pending = new Map<number, Pending>();
-  private readonly ready: Promise<void>;
-
-  constructor(serial: string, onClosed: (reason: string) => void) {
-    const ws = new WebSocket(wsUrl("/ws/files", { serial }));
-    ws.binaryType = "arraybuffer";
-    this.ws = ws;
-    this.ready = new Promise<void>((resolve, reject) => {
-      ws.addEventListener("open", () => resolve());
-      ws.addEventListener("close", (ev) => {
-        reject(new Error(ev.reason || `files channel closed (${ev.code})`));
-        this.ws = null;
-        for (const p of this.pending.values()) p.onText({ id: 0, type: "error", message: "connection closed" });
-        this.pending.clear();
-        onClosed(ev.reason || (ev.code === 1000 ? "" : `connection closed (${ev.code})`));
-      });
-    });
-    this.ready.catch(() => undefined);
-    ws.addEventListener("message", (ev) => this.onMessage(ev.data));
-  }
-
-  get inFlight(): number {
-    return this.pending.size;
-  }
-
-  close(): void {
-    this.ws?.close();
-  }
-
-  private onMessage(data: unknown): void {
-    if (data instanceof ArrayBuffer) {
-      if (data.byteLength < FILES_BINARY_PREFIX) return;
-      const id = new DataView(data).getUint32(0, true);
-      this.pending.get(id)?.onBinary?.(new Uint8Array(data, FILES_BINARY_PREFIX));
-      return;
-    }
-    if (typeof data !== "string") return;
-    let msg: FilesResponse;
-    try {
-      msg = JSON.parse(data) as FilesResponse;
-    } catch {
-      return;
-    }
-    const p = this.pending.get(msg.id);
-    if (!p) return;
-    if (msg.type === "done" || msg.type === "error" || msg.type === "list" || msg.type === "stat")
-      this.pending.delete(msg.id);
-    p.onText(msg);
-  }
-
-  private async send(req: FilesRequest | FilesPushEnd): Promise<void> {
-    await this.ready;
-    if (!this.ws) throw new Error("files channel closed");
-    this.ws.send(JSON.stringify(req));
-  }
-
-  private async sendBinary(id: number, chunk: Uint8Array): Promise<void> {
-    const ws = this.ws;
-    if (!ws) throw new Error("files channel closed");
-    while (ws.bufferedAmount > PUSH_HIGH_WATER && ws.readyState === WebSocket.OPEN) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    if (ws.readyState !== WebSocket.OPEN) throw new Error("files channel closed");
-    const frame = new Uint8Array(FILES_BINARY_PREFIX + chunk.byteLength);
-    new DataView(frame.buffer).setUint32(0, id, true);
-    frame.set(chunk, FILES_BINARY_PREFIX);
-    ws.send(frame);
-  }
-
-  list(path: string): Promise<FileEntry[]> {
-    const id = this.nextId++;
-    return new Promise<FileEntry[]>((resolve, reject) => {
-      this.pending.set(id, {
-        onText: (msg) => {
-          if (msg.type === "list") resolve(msg.entries);
-          else if (msg.type === "error") reject(new Error(msg.message));
-        },
-      });
-      this.send({ id, op: "list", path }).catch(reject);
-    });
-  }
-
-  stat(path: string): Promise<FileEntry> {
-    const id = this.nextId++;
-    return new Promise<FileEntry>((resolve, reject) => {
-      this.pending.set(id, {
-        onText: (msg) => {
-          if (msg.type === "stat") resolve(msg.entry);
-          else if (msg.type === "error") reject(new Error(msg.message));
-        },
-      });
-      this.send({ id, op: "stat", path }).catch(reject);
-    });
-  }
-
-  pull(path: string, onProgress: (bytes: number) => void): Promise<Blob> {
-    const id = this.nextId++;
-    const chunks: Uint8Array[] = [];
-    let received = 0;
-    return new Promise<Blob>((resolve, reject) => {
-      this.pending.set(id, {
-        onBinary: (chunk) => {
-          chunks.push(chunk);
-          received += chunk.byteLength;
-          onProgress(received);
-        },
-        onText: (msg) => {
-          if (msg.type === "done") resolve(new Blob(chunks as BlobPart[]));
-          else if (msg.type === "error") reject(new Error(msg.message));
-          else if (msg.type === "progress") onProgress(msg.bytes);
-        },
-      });
-      this.send({ id, op: "pull", path }).catch(reject);
-    });
-  }
-
-  async push(path: string, file: File, onProgress: (bytes: number) => void): Promise<void> {
-    const id = this.nextId++;
-    // Set by a server error; the send loop checks it so a failed upload stops streaming at once
-    // (the server already dropped the op and ignores further frames).
-    let failed: Error | null = null;
-    let ready!: () => void;
-    let done!: () => void;
-    let rejectDone!: (err: Error) => void;
-    const readyP = new Promise<void>((resolve) => {
-      ready = resolve;
-    });
-    const doneP = new Promise<void>((resolve, reject) => {
-      done = resolve;
-      rejectDone = reject;
-    });
-    doneP.catch(() => undefined);
-    // Progress is the furthest point either side reports: the server's acked count trails what
-    // we sent by up to the socket buffer, so mixing the two raw would move the bar backwards.
-    let sent = 0;
-    let acked = 0;
-    const report = () => onProgress(Math.max(sent, acked));
-    this.pending.set(id, {
-      onText: (msg) => {
-        if (msg.type === "ready") ready();
-        else if (msg.type === "done") done();
-        else if (msg.type === "progress") {
-          acked = msg.bytes;
-          report();
-        } else if (msg.type === "error") {
-          failed = new Error(msg.message);
-          rejectDone(failed);
-        }
-      },
-    });
-    await this.send({ id, op: "push", path, size: file.size });
-    await Promise.race([readyP, doneP]);
-    const reader = file.stream().getReader();
-    try {
-      for (;;) {
-        const { value, done: eof } = await reader.read();
-        if (eof) break;
-        for (let off = 0; off < value.byteLength; off += FILES_CHUNK_SIZE) {
-          if (failed) throw failed;
-          const chunk = value.subarray(off, Math.min(off + FILES_CHUNK_SIZE, value.byteLength));
-          await this.sendBinary(id, chunk);
-          sent += chunk.byteLength;
-          report();
-        }
-      }
-      if (failed) throw failed;
-      await this.send({ id, op: "push-end" });
-    } catch (err) {
-      reader.cancel().catch(() => undefined);
-      this.pending.delete(id);
-      this.send({ id, op: "cancel" }).catch(() => undefined);
-      throw err;
-    }
-    await doneP;
-  }
-}
-
 interface TransferRow {
   tr: HTMLTableRowElement;
+  /** the role="progressbar" track */
+  progress: HTMLDivElement;
   bar: HTMLDivElement;
   status: HTMLTableCellElement;
 }
@@ -288,6 +109,11 @@ export class FilesModal extends Modal {
     name: document.createElement("th"),
     size: document.createElement("th"),
     mtime: document.createElement("th"),
+  };
+  private readonly sortButtons: Record<SortKey, HTMLButtonElement> = {
+    name: document.createElement("button"),
+    size: document.createElement("button"),
+    mtime: document.createElement("button"),
   };
   private readonly status = document.createElement("div");
   private readonly deleteBtn: HTMLButtonElement;
@@ -335,7 +161,11 @@ export class FilesModal extends Modal {
     this.headers.size.className = "col-size";
     this.headers.mtime.className = "col-date";
     for (const key of ["name", "size", "mtime"] as const) {
-      this.headers[key].addEventListener("click", () => this.sortBy(key));
+      const sort = this.sortButtons[key];
+      sort.type = "button";
+      sort.className = "cell-btn";
+      sort.addEventListener("click", () => this.sortBy(key));
+      this.headers[key].appendChild(sort);
     }
     const thActions = document.createElement("th");
     thActions.className = "col-actions";
@@ -447,8 +277,9 @@ export class FilesModal extends Modal {
   private renderSortIndicators(): void {
     const labels: Record<SortKey, string> = { name: "name", size: "size", mtime: "modified" };
     for (const key of ["name", "size", "mtime"] as const) {
-      const arrow = this.sortKey === key ? (this.sortAsc ? " ▲" : " ▼") : "";
-      this.headers[key].textContent = labels[key] + arrow;
+      const active = this.sortKey === key;
+      this.sortButtons[key].textContent = labels[key] + (active ? (this.sortAsc ? " ▲" : " ▼") : "");
+      this.headers[key].setAttribute("aria-sort", active ? (this.sortAsc ? "ascending" : "descending") : "none");
     }
   }
 
@@ -458,7 +289,8 @@ export class FilesModal extends Modal {
       : [...this.entries];
     const dir = this.sortAsc ? 1 : -1;
     list.sort((a, b) => {
-      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      const aDir = opensAsDirectory(a);
+      if (aDir !== opensAsDirectory(b)) return aDir ? -1 : 1;
       let cmp = 0;
       if (this.sortKey === "size") cmp = a.size - b.size;
       else if (this.sortKey === "mtime") cmp = a.mtime - b.mtime;
@@ -492,10 +324,21 @@ export class FilesModal extends Modal {
 
     const tdName = document.createElement("td");
     tdName.className = "col-name";
-    tdName.append(icon(iconFor(entry)), document.createTextNode(entry.name + (entry.isLink ? " →" : "")));
     tdName.title = entry.name;
-    if (entry.isDir) tdName.addEventListener("click", () => void this.load(joinPath(this.path, entry.name)));
-    else if (entry.isLink) tdName.addEventListener("click", () => void this.openLink(entry));
+    const label = entry.name + (entry.isLink ? " →" : "");
+    if (entry.isDir || entry.isLink) {
+      // A real button so Enter/Space work. A link opens what it points at: a directory is entered,
+      // anything else is downloaded (the click's user activation reaches download() synchronously).
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "cell-btn";
+      open.append(icon(iconFor(entry)), label);
+      open.addEventListener("click", () => {
+        if (opensAsDirectory(entry)) void this.load(joinPath(this.path, entry.name));
+        else void this.download(entry);
+      });
+      tdName.appendChild(open);
+    } else tdName.append(icon(iconFor(entry)), label);
 
     const tdSize = document.createElement("td");
     tdSize.className = "col-size";
@@ -507,7 +350,9 @@ export class FilesModal extends Modal {
     const tdActions = document.createElement("td");
     const actions = document.createElement("div");
     actions.className = "row-actions";
-    if (!entry.isDir) actions.appendChild(iconButton("download", "Download", () => void this.download(entry)));
+    if (!opensAsDirectory(entry)) {
+      actions.appendChild(iconButton("download", "Download", () => void this.download(entry)));
+    }
     actions.appendChild(iconButton("trash", "Delete", () => void this.deletePaths([entry.name])));
     tdActions.appendChild(actions);
 
@@ -532,7 +377,7 @@ export class FilesModal extends Modal {
       : "";
     this.status.textContent = `${n} selected / ${visible} item${visible === 1 ? "" : "s"}${transfers}`;
     this.deleteBtn.disabled = n === 0;
-    const files = [...this.selected].filter((name) => this.entries.some((e) => e.name === name && !e.isDir));
+    const files = this.entries.filter((e) => this.selected.has(e.name) && !opensAsDirectory(e));
     this.downloadBtn.disabled = files.length === 0;
   }
 
@@ -548,6 +393,11 @@ export class FilesModal extends Modal {
     const bar = document.createElement("div");
     const progress = document.createElement("div");
     progress.className = "progress";
+    progress.setAttribute("role", "progressbar");
+    progress.setAttribute("aria-label", label);
+    progress.setAttribute("aria-valuemin", "0");
+    progress.setAttribute("aria-valuemax", "100");
+    progress.setAttribute("aria-valuenow", "0");
     progress.appendChild(bar);
     tdName.appendChild(progress);
     const status = document.createElement("td");
@@ -557,7 +407,21 @@ export class FilesModal extends Modal {
     this.transferBody.prepend(tr);
     this.transfers++;
     this.updateFooter();
-    return { tr, bar, status };
+    return { tr, progress, bar, status };
+  }
+
+  private setProgress(row: TransferRow, bytes: number, total: number): void {
+    if (total > 0) {
+      const pct = Math.min(100, (bytes / total) * 100);
+      row.bar.style.width = `${pct}%`;
+      row.progress.setAttribute("aria-valuenow", String(Math.floor(pct)));
+      row.status.textContent = `${formatSize(bytes)} / ${formatSize(total)}`;
+    } else {
+      // size unknown (e.g. /proc files report 0): indeterminate, which ARIA spells as no valuenow
+      row.bar.style.width = "50%";
+      row.progress.removeAttribute("aria-valuenow");
+      row.status.textContent = formatSize(bytes);
+    }
   }
 
   private endTransfer(row: TransferRow, text: string | null): void {
@@ -571,51 +435,52 @@ export class FilesModal extends Modal {
     this.updateFooter();
   }
 
-  /**
-   * LIST and lstat report symlinks as links, not dirs (e.g. /sdcard, /etc, /d). Try to enter the
-   * target as a directory; if that fails it is a file link, so download it instead.
-   */
-  private async openLink(entry: FileEntry): Promise<void> {
-    const target = joinPath(this.path, entry.name);
-    this.status.textContent = "loading…";
-    this.hideMessage();
-    let entries: FileEntry[];
-    try {
-      entries = await this.client.list(target);
-    } catch {
-      if (this.closeStarted) return;
-      this.updateFooter();
-      await this.download(entry);
-      return;
-    }
-    this.path = target;
-    this.entries = entries.filter((e) => e.name !== "." && e.name !== "..");
-    this.selected.clear();
-    this.renderBreadcrumbs();
-    this.render();
-  }
-
   private async download(entry: FileEntry): Promise<void> {
+    const path = joinPath(this.path, entry.name);
+    // A large file goes straight to disk where the browser can, since a Blob would hold all of it
+    // in memory. The picker needs the click's user activation, so it runs before anything is awaited.
+    const host: Window & SaveFilePickerHost = window;
+    let picked: FileSystemWritableFileStream | null = null;
+    if (entry.size > STREAM_TO_DISK_MIN && host.showSaveFilePicker) {
+      try {
+        const handle = await host.showSaveFilePicker({ suggestedName: entry.name });
+        picked = await handle.createWritable();
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        // no activation left (a later file of a multi-download) or the handle is not writable: Blob path
+      }
+    }
+    const disk = picked;
     const row = this.addTransferRow(`↓ ${entry.name}`);
     try {
-      const blob = await this.client.pull(joinPath(this.path, entry.name), (bytes) => {
-        row.bar.style.width = entry.size ? `${Math.min(100, (bytes / entry.size) * 100)}%` : "50%";
-        row.status.textContent = `${formatSize(bytes)}${entry.size ? ` / ${formatSize(entry.size)}` : ""}`;
-      });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = entry.name;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      const chunks: Uint8Array<ArrayBuffer>[] = [];
+      await this.client.pull(
+        path,
+        disk
+          ? (chunk) => disk.write(chunk)
+          : (chunk) => {
+              chunks.push(chunk);
+            },
+        (bytes) => this.setProgress(row, bytes, entry.size),
+      );
+      if (disk) await disk.close();
+      else {
+        const url = URL.createObjectURL(new Blob(chunks));
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = entry.name;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      }
       this.endTransfer(row, null);
     } catch (err) {
+      void disk?.abort().catch(() => undefined);
       this.endTransfer(row, `download failed: ${errorMessage(err)}`);
     }
   }
 
   private async downloadSelected(): Promise<void> {
-    const files = this.entries.filter((e) => this.selected.has(e.name) && !e.isDir);
+    const files = this.entries.filter((e) => this.selected.has(e.name) && !opensAsDirectory(e));
     for (const f of files) await this.download(f);
   }
 
@@ -625,10 +490,7 @@ export class FilesModal extends Modal {
     for (const file of files) {
       const row = this.addTransferRow(`↑ ${file.name}`);
       try {
-        await this.client.push(joinPath(dir, file.name), file, (bytes) => {
-          row.bar.style.width = file.size ? `${Math.min(100, (bytes / file.size) * 100)}%` : "100%";
-          row.status.textContent = `${formatSize(bytes)} / ${formatSize(file.size)}`;
-        });
+        await this.client.push(joinPath(dir, file.name), file, (acked) => this.setProgress(row, acked, file.size));
         this.endTransfer(row, null);
       } catch (err) {
         this.endTransfer(row, `upload failed: ${errorMessage(err)}`);

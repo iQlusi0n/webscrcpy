@@ -18,7 +18,7 @@ import {
   type WsHandlers,
 } from "./app.ts";
 import type { AuthService, Principal } from "./auth/index.ts";
-import { type CookieAttrs, sessionCookie } from "./auth/session.ts";
+import { type CookieAttrs, SESSION_COOKIE, sessionCookie } from "./auth/session.ts";
 import { isLoopbackAddress, MAX_BODY_BYTES, type SecurityPolicy } from "./security.ts";
 import type { StaticFiles } from "./static.ts";
 
@@ -239,8 +239,10 @@ export class Router implements AppRouter {
       this.deps.auth.checkGate(matched.route.gate, principal);
       const ctx = this.buildContext(req, url, matched.params, principal, isLoopback, secure);
       const res = await matched.route.handler(ctx);
-      // Sliding session: the DB expiry moved, so the browser's cookie lifetime must move with it.
-      if (principal.renewedToken !== undefined)
+      // Sliding session: the DB expiry moved, so the browser's cookie lifetime must move with it,
+      // unless the handler set the session cookie itself (login, or logout clearing it).
+      const handlerSetIt = res.headers.getSetCookie().some((cookie) => cookie.startsWith(`${SESSION_COOKIE}=`));
+      if (principal.renewedToken !== undefined && !handlerSetIt)
         res.headers.append("Set-Cookie", sessionCookie(principal.renewedToken, ctx.cookieAttrs));
       return res;
     }
@@ -279,6 +281,8 @@ export class Router implements AppRouter {
   }
 
   readonly websocket: WebSocketHandler<WsData> = {
+    // Largest legitimate frame is a 256 KiB scrcpy control message; Bun's default is 16 MiB.
+    maxPayloadLength: MAX_BODY_BYTES,
     open: (ws) => {
       this.sockets.add(ws);
       const h = this.handlersFor(ws);

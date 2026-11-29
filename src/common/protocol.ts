@@ -136,6 +136,8 @@ export interface FileEntry {
   mtime: number;
   isDir: boolean;
   isLink: boolean;
+  /** only on `list` entries that are symlinks: true when the link resolves to a directory */
+  linkTargetIsDir?: boolean;
 }
 
 /** Text frames browser → server. `id` echoes back in every response for that request. */
@@ -151,8 +153,10 @@ export type FilesRequest =
  * u32 LE request id, then a `{done}` text frame. For `push`, the browser sends binary frames
  * prefixed with the u32 LE request id after `{ready}`, and ends with `{id, op:"push-end"}`.
  * `progress.bytes` counts bytes the server has already written to the device, so it is an ack:
- * the browser should cap the bytes it has sent but not yet seen acknowledged. After a failed
- * or cancelled transfer the server reopens its `sync:` socket; the next request starts clean.
+ * the browser must keep the bytes it has sent but not yet seen acknowledged under
+ * FILES_PUSH_WINDOW (the server fails the push if they exceed twice that). A final `progress`
+ * equal to the file size precedes `done`. After a failed or cancelled transfer the server reopens
+ * its `sync:` socket; the next request starts clean.
  */
 export type FilesResponse =
   | { id: number; type: "list"; entries: FileEntry[] }
@@ -164,3 +168,5 @@ export type FilesResponse =
 export type FilesPushEnd = { id: number; op: "push-end" };
 export const FILES_BINARY_PREFIX = 4;
 export const FILES_CHUNK_SIZE = 64 * 1024;
+/** Upload flow-control window: bytes sent but not yet acknowledged by a `progress` message. */
+export const FILES_PUSH_WINDOW = 4 * 1024 * 1024;

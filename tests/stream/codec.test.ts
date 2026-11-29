@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   annexBToLengthPrefixed,
+  av1CodecStringFromAv1C,
   buildAvcC,
   buildConfigFromPacket,
+  findSequenceHeaderObu,
   h264CodecString,
   h265CodecString,
   parseH264Sps,
@@ -89,8 +91,59 @@ describe("Annex-B helpers", () => {
     const raw = hex("00 00 00 05 65 AA BB CC DD");
     expect(annexBToLengthPrefixed(raw)).toBe(raw);
   });
+  test("annexBToLengthPrefixed drops a NAL that is only zero bytes", () => {
+    const out = annexBToLengthPrefixed(hex("00 00 00 01 65 AA 00 00 01 00 00"));
+    expect(Array.from(out)).toEqual([0, 0, 0, 2, 0x65, 0xaa]);
+    expect(Array.from(annexBToLengthPrefixed(hex("00 00 00 01 65 AA 00 00 00 01")))).toEqual([0, 0, 0, 2, 0x65, 0xaa]);
+  });
+  test("annexBToLengthPrefixed gives the same framing for 4-byte-only, 3-byte and mixed start codes", () => {
+    // payloads include 00 00 03 escapes, 00 00 02 and a lone 01 to exercise the scanner
+    const nalus = [
+      hex("67 64 00 28 AC 00 00 03 00 04"),
+      hex("68 EB E3 CB 22 C0"),
+      hex("65 88 00 00 02 01 00 01 FF"),
+      hex("41"),
+    ];
+    const frame = (codes: readonly string[]): Uint8Array =>
+      Uint8Array.from(nalus.flatMap((nal, i) => [...hex(codes[i % codes.length] ?? ""), ...nal]));
+    const expected = nalus.flatMap((nal) => [0, 0, 0, nal.length, ...nal]);
+    const four = frame(["00 00 00 01"]);
+    const fourBefore = Array.from(four);
+    expect(Array.from(annexBToLengthPrefixed(four))).toEqual(expected);
+    expect(Array.from(four)).toEqual(fourBefore); // input is not rewritten in place
+    expect(Array.from(annexBToLengthPrefixed(frame(["00 00 01"])))).toEqual(expected);
+    expect(Array.from(annexBToLengthPrefixed(frame(["00 00 00 01", "00 00 01"])))).toEqual(expected);
+    expect(Array.from(annexBToLengthPrefixed(frame(["00 00 00 01", "00 00 00 00 01"])))).toEqual(expected);
+  });
   test("stripEmulationPrevention removes 00 00 03 escapes", () => {
     expect(Array.from(stripEmulationPrevention(hex("00 00 03 01 00 00 03 00 03")))).toEqual([0, 0, 1, 0, 0, 0, 3]);
+  });
+});
+
+describe("AV1", () => {
+  // captured from an Android 14 emulator
+  const AV1C = hex("81 05 0C 00");
+  // temporal delimiter, then the first bytes of the 14-byte sequence header OBU
+  const KEYFRAME_HEAD = hex("12 00 0A 0E 00 00 00 2C D4 7F 3F C0");
+  test("config packet that is a bare av1C record yields codec string, session size and the record", () => {
+    const built = buildConfigFromPacket("av1", AV1C, 1080, 2400);
+    expect(built?.config.codec).toBe("av01.0.05M.08");
+    expect(built?.config.codedWidth).toBe(1080);
+    expect(built?.config.codedHeight).toBe(2400);
+    expect(built?.config.description).toEqual(AV1C);
+  });
+  test("av1C fields map to profile, level, tier and bit depth", () => {
+    expect(av1CodecStringFromAv1C(hex("81 2D CC 00"))).toBe("av01.1.13H.10");
+    expect(av1CodecStringFromAv1C(hex("81 48 6C 00"))).toBe("av01.2.08M.12");
+    expect(av1CodecStringFromAv1C(hex("81 05 0C"))).toBeNull();
+    expect(av1CodecStringFromAv1C(KEYFRAME_HEAD)).toBeNull();
+  });
+  test("sequence header is found behind the temporal delimiter of a keyframe", () => {
+    // the capture is cut short: pad the sequence header to its declared size, then a frame OBU
+    const keyframe = Uint8Array.of(...KEYFRAME_HEAD, 1, 2, 3, 4, 5, 6, 0x32, 0x01, 0xff);
+    const obu = findSequenceHeaderObu(keyframe);
+    expect(obu && Array.from(obu)).toEqual(Array.from(keyframe.subarray(2, 18)));
+    expect(findSequenceHeaderObu(KEYFRAME_HEAD)).toBeNull();
   });
 });
 

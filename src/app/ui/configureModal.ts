@@ -5,6 +5,7 @@ import { api, errorMessage, wsUrl } from "../api.ts";
 import { encoderMatchesCodec, isSoftwareEncoder } from "../stream/codec.ts";
 import { streamBlockedReason } from "./context.ts";
 import { deviceDisplayName } from "./deviceCard.ts";
+import { FIT_TO_SCREEN_DEFAULT } from "./fitToScreen.ts";
 import { button, Modal } from "./modal.ts";
 import { StreamModal } from "./streamModal.ts";
 
@@ -41,7 +42,7 @@ const DEFAULTS: Required<Omit<DeviceStreamSettings, "videoEncoder" | "displayId"
   maxSize: 0,
   iFrameInterval: 10,
   codecOptions: "",
-  fitToScreen: true,
+  fitToScreen: FIT_TO_SCREEN_DEFAULT,
 };
 
 function videoCodecOf(encoder: string): VideoCodec | null {
@@ -203,11 +204,12 @@ export class ConfigureModal extends Modal {
   private readonly saveBtn: HTMLButtonElement;
   private readonly connectBtn: HTMLButtonElement;
   private readonly resetBtn: HTMLButtonElement;
+  private readonly retryBtn: HTMLButtonElement;
 
   constructor(private readonly device: DeviceDescriptor) {
     super({ title: `Configure stream — ${deviceDisplayName(device)}` });
-    this.status.className = "note";
-    this.status.textContent = "probing device…";
+    this.retryBtn = button("Retry", "default", () => void this.load());
+    this.retryBtn.style.marginTop = "12px";
     this.form.classList.add("hidden");
 
     this.iFrameInterval.type = "number";
@@ -246,7 +248,7 @@ export class ConfigureModal extends Modal {
       labeled("audio source", this.audioSource),
       advanced,
     );
-    this.body.append(this.status, this.form);
+    this.body.append(this.status, this.retryBtn, this.form);
 
     this.resetBtn = button("Reset", "default", () => this.applySettings({}));
     this.saveBtn = button("Save", "default", () => void this.save());
@@ -277,6 +279,10 @@ export class ConfigureModal extends Modal {
   }
 
   private async load(): Promise<void> {
+    this.probeRun?.cancel();
+    this.status.className = "note";
+    this.status.textContent = "probing device…";
+    this.retryBtn.classList.add("hidden");
     this.probeRun = probe(this.device.serial);
     try {
       const [probeResult, saved] = await Promise.all([this.probeRun.result, api.settings.device(this.device.serial)]);
@@ -294,6 +300,7 @@ export class ConfigureModal extends Modal {
       if (this.closeStarted) return;
       this.status.className = "note note-error";
       this.status.textContent = `probe failed: ${errorMessage(err)}`;
+      this.retryBtn.classList.remove("hidden");
     }
   }
 

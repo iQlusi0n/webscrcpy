@@ -36,18 +36,21 @@ export class DrainWaiter {
 
 /**
  * Open sockets on one endpoint. On shutdown each one is torn down through `release` (device-side
- * cleanup first, so SIGTERM doesn't strand tunnels or PTYs) and closed with GOING_AWAY.
+ * cleanup first, so SIGTERM doesn't strand tunnels or PTYs) and closed with GOING_AWAY; the hook
+ * settles only when every `release` has, which is what the server's shutdown cap waits on.
  */
 export class LiveSockets {
   private readonly sockets = new Set<AppSocket>();
 
-  constructor(services: AppServices, release: (ws: AppSocket) => void) {
-    services.onShutdown?.(() => {
+  constructor(services: AppServices, release: (ws: AppSocket) => void | Promise<void>) {
+    services.onShutdown?.(async () => {
+      const releasing: (void | Promise<void>)[] = [];
       for (const ws of [...this.sockets]) {
         this.sockets.delete(ws);
-        release(ws);
+        releasing.push(release(ws));
         closeWith(ws, WsClose.GOING_AWAY);
       }
+      await Promise.allSettled(releasing);
     });
   }
 

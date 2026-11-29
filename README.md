@@ -21,6 +21,7 @@ bun install
 bun run dev                      # builds the web bundle, runs the server with reload
 bun run build                    # dist/webscrcpy single-file executable (+ dist/public)
 bun run check                    # biome lint + tsc + bun test
+bun run smoke --url http://127.0.0.1:8000   # device-path check: needs the server running and a device or emulator attached
 ```
 
 ## Configuration

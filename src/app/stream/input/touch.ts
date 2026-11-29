@@ -158,8 +158,10 @@ export class TouchInput {
       return;
     }
     if (!point) return;
-    this.canvas.setPointerCapture(e.pointerId);
     const id = this.pointers.freeTouchId();
+    // an 11th finger has no slot on the device; reusing an id would hijack a finger still down
+    if (id === null) return;
+    this.canvas.setPointerCapture(e.pointerId);
     this.emit(this.pointers.down(e.pointerId, id, point, e.pressure || 1, 0, null));
   };
 

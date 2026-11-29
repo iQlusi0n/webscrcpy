@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { fitMaxSize, resolveMaxSize } from "../../src/app/ui/fitToScreen.ts";
+import { FIT_TO_SCREEN_DEFAULT, fitMaxSize, resolveMaxSize } from "../../src/app/ui/fitToScreen.ts";
 
 describe("fitMaxSize", () => {
   test("uses the longer viewport side in device pixels, rounded down to a multiple of 8", () => {
@@ -23,8 +23,12 @@ describe("resolveMaxSize", () => {
     expect(resolveMaxSize({ fitToScreen: true, maxSize: 480 }, viewport).maxSize).toBe(1920);
   });
 
-  test("explicit maxSize is kept when fitToScreen is off or unset", () => {
+  test("explicit maxSize is kept only when fitToScreen is off", () => {
     expect(resolveMaxSize({ fitToScreen: false, maxSize: 480 }, viewport).maxSize).toBe(480);
-    expect(resolveMaxSize({ maxSize: 480 }, viewport).maxSize).toBe(480);
+  });
+
+  test("unset fitToScreen means on, the same default the Configure form shows", () => {
+    expect(FIT_TO_SCREEN_DEFAULT).toBe(true);
+    expect(resolveMaxSize({ maxSize: 480 }, viewport).maxSize).toBe(1920);
   });
 });

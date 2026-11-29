@@ -69,12 +69,16 @@ class StreamSession {
   private readonly sockets: AdbSocket[] = [];
   private readonly readers: SocketReader[] = [];
   private controlWriter: WritableStreamDefaultWriter<Uint8Array> | undefined;
+  /** only `cancel` is needed; Tango's reader type and the global one are not assignable to each other */
+  private controlReader: { cancel(): Promise<void> } | undefined;
+  private controlWriteFailed = false;
   private readonly pendingControl: Uint8Array[] = [];
   private readonly congestion = new CongestionController();
   private gotConfig = false;
   private stallTimer: Timer | undefined;
   private stallResets = 0;
-  private released = false;
+  /** set by `release()`; settles when the device-side cleanup has been sent */
+  private released: Promise<void> | undefined;
   private width = 0;
   private height = 0;
 
@@ -149,15 +153,20 @@ class StreamSession {
         return;
       }
       void this.teeOutput(process);
-      void process.exited.then(() => {
+      const onServerExit = (): void => {
         if (this.released) return;
         this.log.warn(`${serial}: scrcpy-server exited`);
         this.fail("scrcpy-server exited");
-      });
+      };
+      void process.exited.then(onServerExit, onServerExit);
 
       if (this.tunnel) await this.acceptReverse(this.tunnel, expected);
       else await this.connectForward(adb, this.tunnelName, expected);
-      if (this.released) return;
+      if (this.released) {
+        // a socket that arrived after release() already emptied `this.sockets` must still be closed
+        void this.teardownDevice();
+        return;
+      }
       const [videoSocket, maybeAudio, maybeControl] = this.sockets;
       const audioSocket = audioCodec === undefined ? undefined : maybeAudio;
       const controlSocket = audioCodec === undefined ? maybeAudio : maybeControl;
@@ -209,7 +218,7 @@ class StreamSession {
       await Promise.race(loops);
       if (!this.released) {
         this.log.info(`${serial}: stream ended by device`);
-        this.release();
+        void this.release();
         if (this.ws.readyState <= 1) this.ws.close();
       }
     } catch (error) {
@@ -263,6 +272,17 @@ class StreamSession {
     }
   }
 
+  /** scrcpy-server prints `[server] LEVEL: text`; keep its level so device errors are not buried at info. */
+  private logDeviceLine(line: string): void {
+    if (!line.trim()) return;
+    const match = /^\[server\] (DEBUG|INFO|WARN|ERROR): (.*)$/.exec(line);
+    const text = `${this.options.serial} [device] ${match?.[2] ?? line}`;
+    if (match?.[1] === "ERROR") this.log.error(text);
+    else if (match?.[1] === "WARN") this.log.warn(text);
+    else if (match?.[1] === "DEBUG") this.log.debug(text);
+    else this.log.info(text);
+  }
+
   private async teeOutput(process: AdbNoneProtocolProcess): Promise<void> {
     const reader = process.output.getReader();
     const decoder = new TextDecoder();
@@ -274,9 +294,9 @@ class StreamSession {
         carry += decoder.decode(value, { stream: true });
         const lines = carry.split("\n");
         carry = lines.pop() ?? "";
-        for (const line of lines) if (line.trim()) this.log.info(`${this.options.serial} [server] ${line}`);
+        for (const line of lines) this.logDeviceLine(line);
       }
-      if (carry.trim()) this.log.info(`${this.options.serial} [server] ${carry}`);
+      this.logDeviceLine(carry);
     } catch {
       // process socket closed
     }
@@ -330,6 +350,7 @@ class StreamSession {
 
   private async deviceMessageLoop(control: AdbSocket): Promise<void> {
     const reader = control.readable.getReader();
+    this.controlReader = reader;
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return;
@@ -386,42 +407,55 @@ class StreamSession {
       return;
     }
     this.controlWriter.write(message).catch((error: unknown) => {
-      if (!this.released) this.log.debug(`${this.options.serial}: control write failed: ${describe(error)}`);
+      if (this.released || this.controlWriteFailed) return;
+      // one line at warn: after this the session shows video but takes no input
+      this.controlWriteFailed = true;
+      this.log.warn(`${this.options.serial}: control write failed, input is dead: ${describe(error)}`);
     });
   }
 
   private fail(reason: string): void {
-    this.release();
+    void this.release();
     closeWith(this.ws, WsClose.SESSION_FAILED, reason);
   }
 
-  /** Tear down device-side resources; idempotent. Does not close the WebSocket. */
-  release(): void {
-    if (this.released) return;
-    this.released = true;
+  /**
+   * Tear down device-side resources; idempotent. Does not close the WebSocket. The promise settles
+   * once the device-side cleanup (reverse rule removal, process kill) has actually been sent, which
+   * is what shutdown waits for.
+   */
+  release(): Promise<void> {
+    if (this.released) return this.released;
     clearTimeout(this.stallTimer);
     this.pendingControl.length = 0;
     void this.controlWriter?.close().catch(() => undefined);
-    this.teardownDevice();
+    this.released = this.teardownDevice();
+    return this.released;
   }
 
   /**
    * Close everything created so far; safe to call repeatedly. Also used mid-`start()` when
    * `release()` ran while an await was pending, so the step that just finished gets undone too.
    */
-  private teardownDevice(): void {
-    for (const reader of this.readers.splice(0)) void reader.cancel();
-    for (const socket of this.sockets.splice(0)) void Promise.resolve(socket.close()).catch(() => undefined);
+  private teardownDevice(): Promise<void> {
+    const pending: Promise<unknown>[] = [];
+    for (const reader of this.readers.splice(0)) pending.push(reader.cancel());
+    if (this.controlReader) {
+      pending.push(this.controlReader.cancel());
+      this.controlReader = undefined;
+    }
+    for (const socket of this.sockets.splice(0)) pending.push(Promise.resolve(socket.close()));
     this.tunnel?.close();
     const { adb, tunnelName, process } = this;
     if (adb && tunnelName && this.reverseAdded) {
       this.reverseAdded = false;
-      void adb.reverse.remove(tunnelName).catch(() => undefined);
+      pending.push(adb.reverse.remove(tunnelName));
     }
     if (process) {
       this.process = undefined;
-      void Promise.resolve(process.kill()).catch(() => undefined);
+      pending.push(Promise.resolve(process.kill()));
     }
+    return Promise.allSettled(pending).then(() => undefined);
   }
 }
 
@@ -442,9 +476,9 @@ function wrapBuffered(socket: AdbSocket, reader: SocketReader): AdbSocket {
 
 export function registerStream(router: AppRouter, service: AdbService, services: AppServices): void {
   const log = services.log("stream");
-  const releaseSession = (ws: AppSocket): void => {
+  const releaseSession = (ws: AppSocket): Promise<void> => {
     const session = ws.data.state;
-    if (session instanceof StreamSession) session.release();
+    return session instanceof StreamSession ? session.release() : Promise.resolve();
   };
   const live = new LiveSockets(services, releaseSession);
   router.ws(
@@ -472,7 +506,7 @@ export function registerStream(router: AppRouter, service: AdbService, services:
       },
       close(ws: AppSocket) {
         live.delete(ws);
-        releaseSession(ws);
+        void releaseSession(ws);
       },
     },
   );

@@ -303,6 +303,8 @@ export class UhidInput {
   constructor(
     private readonly send: SendControl,
     private readonly canvas: HTMLElement,
+    /** true once the scrcpy-server behind `send` is up (METADATA received) */
+    private readonly isConnected: () => boolean,
   ) {}
 
   get isEnabled(): boolean {
@@ -313,7 +315,9 @@ export class UhidInput {
     if (enabled === this.enabled) return;
     this.enabled = enabled;
     if (enabled) {
-      this.recreateDevices();
+      // before the server is up only the intent is recorded; the session calls recreateDevices()
+      // on METADATA, so the creates are sent exactly once either way
+      if (this.isConnected()) this.recreateDevices();
       document.addEventListener("keydown", this.onKeyDown);
       document.addEventListener("keyup", this.onKeyUp);
       window.addEventListener("blur", this.onBlur);
@@ -330,6 +334,8 @@ export class UhidInput {
       this.modifiers = 0;
       this.pressed.clear();
       this.mouseButtons = 0;
+      // a server that never saw the creates has nothing to release or destroy
+      if (!this.isConnected()) return;
       this.send(uhidInput(UHID_KEYBOARD_ID, keyboardReport(0, [])));
       this.send(uhidInput(UHID_MOUSE_ID, mouseReport(0, 0, 0, 0)));
       this.send(uhidDestroy(UHID_KEYBOARD_ID));
@@ -342,8 +348,8 @@ export class UhidInput {
   }
 
   /**
-   * Send both UHID_CREATEs. Called on enable and again whenever a new scrcpy-server starts
-   * (metadata after connect/refresh), since its UHID table starts empty.
+   * Send both UHID_CREATEs. Called on enable while connected, and by the session whenever a new
+   * scrcpy-server starts (metadata after connect/refresh), since its UHID table starts empty.
    */
   recreateDevices(): void {
     this.send(uhidCreate(UHID_KEYBOARD_ID, 0, 0, "webscrcpy keyboard", KEYBOARD_DESCRIPTOR));

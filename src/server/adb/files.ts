@@ -6,6 +6,7 @@
 import {
   FILES_BINARY_PREFIX,
   FILES_CHUNK_SIZE,
+  FILES_PUSH_WINDOW,
   type FileEntry,
   type FilesPushEnd,
   type FilesRequest,
@@ -31,9 +32,15 @@ const S_IFMT = 0o170000;
 const S_IFDIR = 0o040000;
 const S_IFLNK = 0o120000;
 
+/** The (possibly still opening) `sync:` socket an operation runs on; identity tells resets apart. */
+type SyncHandle = Promise<AdbSync>;
+
 interface PushOp {
   kind: "push";
+  sync: SyncHandle;
   writer: WritableStreamDefaultWriter<Uint8Array>;
+  /** bytes accepted from the browser, written or still queued */
+  received: number;
   /** bytes handed to the sync socket (resolved writes), reported as `progress` */
   written: number;
   lastProgress: number;
@@ -41,17 +48,19 @@ interface PushOp {
 }
 interface PullOp {
   kind: "pull";
+  sync: SyncHandle;
   cancel(): void;
 }
 /** Reserved synchronously when the request arrives; replaced once the sync socket is ready. */
 interface PendingOp {
   kind: "pending";
+  sync: SyncHandle;
 }
 type FileOp = PushOp | PullOp | PendingOp;
 
 interface FilesState {
   serial: string;
-  sync?: Promise<AdbSync>;
+  sync?: SyncHandle;
   ops: Map<number, FileOp>;
   drain: DrainWaiter;
   closed: boolean;
@@ -105,11 +114,12 @@ function prefixed(id: number, chunk: Uint8Array): Uint8Array {
   return frame;
 }
 
-async function getSync(state: FilesState, service: AdbService): Promise<AdbSync> {
+function syncFor(state: FilesState, service: AdbService): SyncHandle {
   if (!state.sync) {
-    state.sync = service.getAdb(state.serial).then((adb) => adb.sync());
-    state.sync.catch(() => {
-      state.sync = undefined;
+    const opening = service.getAdb(state.serial).then((adb) => adb.sync());
+    state.sync = opening;
+    opening.catch(() => {
+      if (state.sync === opening) state.sync = undefined;
     });
   }
   return state.sync;
@@ -117,70 +127,118 @@ async function getSync(state: FilesState, service: AdbService): Promise<AdbSync>
 
 /**
  * adbd ends the `sync:` session after any FAIL, and a cancelled transfer leaves Tango's socket
- * lock held, so drop the cached socket; the next request opens a fresh one.
+ * lock held, so the socket `used` by the operation that went wrong is dropped; the next request
+ * opens a fresh one. Every other operation still bound to that socket is waiting on a lock that
+ * will never be released, so each is failed here instead of hanging.
  */
-function resetSync(state: FilesState): void {
-  const sync = state.sync;
-  state.sync = undefined;
-  void sync?.then((value) => value.dispose()).catch(() => undefined);
+function resetSync(ws: AppSocket, state: FilesState, used: SyncHandle, causeId: number): void {
+  if (state.sync === used) state.sync = undefined;
+  void used.then((sync) => sync.dispose()).catch(() => undefined);
+  for (const [id, op] of [...state.ops]) {
+    if (id === causeId || op.sync !== used) continue;
+    state.ops.delete(id);
+    abortOp(op, "transfer channel reset");
+    send(ws, { id, type: "error", message: "interrupted: another transfer on this channel failed or was cancelled" });
+  }
 }
 
-async function handleList(ws: AppSocket, sync: AdbSync, id: number, path: string): Promise<void> {
+function abortOp(op: FileOp, reason: string): void {
+  if (op.kind === "pull") op.cancel();
+  else if (op.kind === "push") {
+    op.cancelled = true;
+    void op.writer.abort(new Error(reason)).catch(() => undefined);
+  }
+}
+
+/** Whether a symlink points at a directory; false when it dangles or cannot be resolved. */
+async function linkTargetIsDir(sync: AdbSync, path: string): Promise<boolean> {
+  try {
+    // stat follows links but needs stat_v2; older adbd resolves the link when asked for "<path>/".
+    const target = sync.supportsStat ? await sync.stat(path) : await sync.lstat(`${path}/`);
+    return (target.mode & S_IFMT) === S_IFDIR;
+  } catch {
+    return false;
+  }
+}
+
+async function listEntries(sync: AdbSync, path: string): Promise<FileEntry[]> {
   const entries: FileEntry[] = [];
   for await (const entry of sync.opendir(path)) {
     if (entry.name === "." || entry.name === "..") continue;
     entries.push(toFileEntry(entry.name, entry));
   }
-  send(ws, { id, type: "list", entries });
+  // The sync socket handles one request at a time, so links are resolved after the listing.
+  const base = path.endsWith("/") ? path : `${path}/`;
+  for (const entry of entries) {
+    if (entry.isLink) entry.linkTargetIsDir = await linkTargetIsDir(sync, base + entry.name);
+  }
+  return entries;
 }
 
-async function handleStat(ws: AppSocket, sync: AdbSync, id: number, path: string): Promise<void> {
+async function statEntry(sync: AdbSync, path: string): Promise<FileEntry> {
   const stat = await sync.lstat(path);
-  const name = path === "/" ? "/" : path.slice(path.lastIndexOf("/") + 1);
-  send(ws, { id, type: "stat", entry: toFileEntry(name, stat) });
+  return toFileEntry(path === "/" ? "/" : path.slice(path.lastIndexOf("/") + 1), stat);
 }
 
-async function handlePull(ws: AppSocket, state: FilesState, sync: AdbSync, id: number, path: string): Promise<void> {
+async function handlePull(
+  ws: AppSocket,
+  state: FilesState,
+  used: SyncHandle,
+  sync: AdbSync,
+  id: number,
+  path: string,
+): Promise<void> {
   const reader = sync.read(path).getReader();
   let cancelled = false;
   state.ops.set(id, {
     kind: "pull",
+    sync: used,
     cancel() {
       cancelled = true;
       void reader.cancel().catch(() => undefined);
     },
   });
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done || cancelled || state.closed) break;
-      for (let offset = 0; offset < value.byteLength; offset += FILES_CHUNK_SIZE) {
-        await state.drain.waitBelow(ws, PULL_BACKPRESSURE_BYTES);
-        if (cancelled || state.closed) return;
-        ws.send(prefixed(id, value.subarray(offset, Math.min(offset + FILES_CHUNK_SIZE, value.byteLength))));
-      }
+  // No cleanup here on failure: `dispatch` reports the error and resets the socket, and it
+  // recognises the op as still ours only while it is registered.
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done || cancelled || state.closed) break;
+    for (let offset = 0; offset < value.byteLength; offset += FILES_CHUNK_SIZE) {
+      await state.drain.waitBelow(ws, PULL_BACKPRESSURE_BYTES);
+      if (cancelled || state.closed) return;
+      ws.send(prefixed(id, value.subarray(offset, Math.min(offset + FILES_CHUNK_SIZE, value.byteLength))));
     }
-    if (!cancelled && !state.closed) send(ws, { id, type: "done" });
-  } finally {
-    if (state.ops.get(id)?.kind === "pull") state.ops.delete(id);
   }
+  if (cancelled || state.closed) return;
+  state.ops.delete(id);
+  send(ws, { id, type: "done" });
 }
 
-function handlePush(ws: AppSocket, state: FilesState, sync: AdbSync, id: number, path: string, log: Logger): void {
+function handlePush(
+  ws: AppSocket,
+  state: FilesState,
+  used: SyncHandle,
+  sync: AdbSync,
+  id: number,
+  path: string,
+  log: Logger,
+): void {
   const pipe = new TangoTransformStream<Uint8Array, Uint8Array>();
   const writer = pipe.writable.getWriter() as WritableStreamDefaultWriter<Uint8Array>;
-  const op: PushOp = { kind: "push", writer, written: 0, lastProgress: 0, cancelled: false };
+  const op: PushOp = { kind: "push", sync: used, writer, received: 0, written: 0, lastProgress: 0, cancelled: false };
   void sync
     .write({ filename: path, file: pipe.readable, permission: 0o644, mtime: Math.floor(Date.now() / 1000) })
     .then(() => {
-      if (state.ops.get(id) === op) send(ws, { id, type: "done" });
+      if (state.ops.get(id) !== op) return;
+      send(ws, { id, type: "progress", bytes: op.written });
+      send(ws, { id, type: "done" });
     })
     .catch((error: unknown) => {
       void writer.abort(error).catch(() => undefined);
       if (op.cancelled) return;
       log.warn(`${state.serial}: push to ${path} failed: ${describe(error)}`);
       send(ws, { id, type: "error", message: describe(error) });
-      resetSync(state);
+      resetSync(ws, state, used, id);
     })
     .finally(() => {
       if (state.ops.get(id) === op) state.ops.delete(id);
@@ -189,30 +247,35 @@ function handlePush(ws: AppSocket, state: FilesState, sync: AdbSync, id: number,
   send(ws, { id, type: "ready" });
 }
 
-/** Binary push frame: await the device-side write so a fast uploader can't pile up chunks in memory. */
-async function pushChunk(ws: AppSocket, op: PushOp, id: number, chunk: Uint8Array): Promise<void> {
-  try {
-    await op.writer.write(chunk.slice());
-  } catch {
+/**
+ * Binary push frame. Bun does not wait for an async `message` handler, so awaiting the write
+ * here orders nothing and throttles nobody: flow control is the ack window in protocol.ts, and
+ * an uploader that ignores it is failed instead of being buffered without bound.
+ */
+function pushChunk(ws: AppSocket, state: FilesState, op: PushOp, id: number, chunk: Uint8Array): void {
+  op.received += chunk.byteLength;
+  if (op.received - op.written > 2 * FILES_PUSH_WINDOW) {
+    send(ws, { id, type: "error", message: "upload ignored flow control (too many unacknowledged bytes)" });
+    cancelOp(ws, state, id, op, "flow control violated");
     return;
   }
-  op.written += chunk.byteLength;
-  if (op.written - op.lastProgress >= PUSH_PROGRESS_BYTES) {
-    op.lastProgress = op.written;
-    send(ws, { id, type: "progress", bytes: op.written });
-  }
+  op.writer.write(chunk.slice()).then(
+    () => {
+      op.written += chunk.byteLength;
+      if (op.written - op.lastProgress >= PUSH_PROGRESS_BYTES) {
+        op.lastProgress = op.written;
+        send(ws, { id, type: "progress", bytes: op.written });
+      }
+    },
+    () => undefined,
+  );
 }
 
-function cancelOp(state: FilesState, id: number, op: FileOp, reason: string): void {
+function cancelOp(ws: AppSocket, state: FilesState, id: number, op: FileOp, reason: string): void {
   state.ops.delete(id);
-  if (op.kind === "pending") return;
-  if (op.kind === "pull") op.cancel();
-  else {
-    op.cancelled = true;
-    void op.writer.abort(new Error(reason)).catch(() => undefined);
-  }
-  // Both transfers leave the sync socket mid-stream; start over rather than wait it out.
-  resetSync(state);
+  abortOp(op, reason);
+  // A transfer leaves the sync socket mid-stream; start over rather than wait it out.
+  if (op.kind !== "pending") resetSync(ws, state, op.sync, id);
 }
 
 async function dispatch(
@@ -225,7 +288,7 @@ async function dispatch(
   const { id } = request;
   const existing = state.ops.get(id);
   if (request.op === "cancel") {
-    if (existing) cancelOp(state, id, existing, "cancelled");
+    if (existing) cancelOp(ws, state, id, existing, "cancelled");
     return;
   }
   if (request.op === "push-end") {
@@ -237,48 +300,58 @@ async function dispatch(
     send(ws, { id, type: "error", message: "request id already in flight" });
     return;
   }
-  const pending: PendingOp = { kind: "pending" };
+  const used = syncFor(state, service);
+  const pending: PendingOp = { kind: "pending", sync: used };
   state.ops.set(id, pending);
   try {
-    const sync = await getSync(state, service);
-    // cancelled or socket closed while the sync socket was opening
+    const sync = await used;
+    // cancelled, failed by a reset, or socket closed while the sync socket was opening
     if (state.ops.get(id) !== pending) return;
     switch (request.op) {
-      case "list":
-        await handleList(ws, sync, id, request.path);
+      case "list": {
+        const entries = await listEntries(sync, request.path);
+        if (state.ops.get(id) !== pending) return;
         state.ops.delete(id);
+        send(ws, { id, type: "list", entries });
         break;
-      case "stat":
-        await handleStat(ws, sync, id, request.path);
+      }
+      case "stat": {
+        const entry = await statEntry(sync, request.path);
+        if (state.ops.get(id) !== pending) return;
         state.ops.delete(id);
+        send(ws, { id, type: "stat", entry });
         break;
+      }
       case "pull":
-        await handlePull(ws, state, sync, id, request.path);
+        await handlePull(ws, state, used, sync, id, request.path);
         break;
       case "push":
-        handlePush(ws, state, sync, id, request.path, log);
+        handlePush(ws, state, used, sync, id, request.path, log);
         break;
     }
   } catch (error) {
-    const current = state.ops.get(id);
-    if (current === pending || current?.kind === "pull") state.ops.delete(id);
+    // an op no longer registered under this socket was already answered by a cancel or a reset
+    if (state.ops.get(id)?.sync !== used) return;
+    state.ops.delete(id);
     if (state.closed) return;
     send(ws, { id, type: "error", message: describe(error) });
-    resetSync(state);
+    resetSync(ws, state, used, id);
   }
 }
 
-function closeState(state: FilesState): void {
+function closeState(ws: AppSocket, state: FilesState): void {
   if (state.closed) return;
   state.closed = true;
-  for (const [id, op] of [...state.ops]) cancelOp(state, id, op, "socket closed");
+  for (const [id, op] of [...state.ops]) cancelOp(ws, state, id, op, "socket closed");
   state.ops.clear();
-  resetSync(state);
+  const sync = state.sync;
+  state.sync = undefined;
+  void sync?.then((value) => value.dispose()).catch(() => undefined);
 }
 
 export function registerFiles(router: AppRouter, service: AdbService, services: AppServices): void {
   const log = services.log("files");
-  const live = new LiveSockets(services, (ws) => closeState(ws.data.state as FilesState));
+  const live = new LiveSockets(services, (ws) => closeState(ws, ws.data.state as FilesState));
   router.ws(
     "/ws/files",
     "auth",
@@ -312,14 +385,14 @@ export function registerFiles(router: AppRouter, service: AdbService, services: 
           data.byteOffset + FILES_BINARY_PREFIX,
           data.byteLength - FILES_BINARY_PREFIX,
         );
-        return pushChunk(ws, op, id, chunk);
+        pushChunk(ws, state, op, id, chunk);
       },
       drain(ws: AppSocket) {
         (ws.data.state as FilesState).drain.onDrain();
       },
       close(ws: AppSocket) {
         live.delete(ws);
-        closeState(ws.data.state as FilesState);
+        closeState(ws, ws.data.state as FilesState);
       },
     },
   );

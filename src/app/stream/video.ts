@@ -4,7 +4,13 @@
  * fresh keyframe (RESET_VIDEO) at most `MAX_RESET_REQUESTS` times per session.
  */
 import type { VideoCodec } from "@common/scrcpy.ts";
-import { annexBToLengthPrefixed, buildConfigFromPacket, buildConfiglessConfig, isConfiglessCodec } from "./codec.ts";
+import {
+  annexBToLengthPrefixed,
+  buildConfigFromPacket,
+  buildConfiglessConfig,
+  type DecoderConfig,
+  isConfiglessCodec,
+} from "./codec.ts";
 import type { MediaPacket } from "./demuxer.ts";
 
 export interface ScreenInfo {
@@ -26,6 +32,8 @@ export interface VideoRendererOptions {
   stack: HTMLElement;
   /** send RESET_VIDEO; the renderer limits calls per session */
   requestReset(): void;
+  /** true when the decoder gave up after repeated failures; false once decoding can resume */
+  onDecodeFailure(failed: boolean): void;
 }
 
 const WATCHDOG_MS = 5000;
@@ -41,6 +49,7 @@ export class VideoRenderer {
   private readonly container: HTMLElement;
   private readonly stack: HTMLElement;
   private readonly requestReset: () => void;
+  private readonly onDecodeFailure: (failed: boolean) => void;
   private readonly resizeObserver: ResizeObserver;
 
   private decoder: VideoDecoder | null = null;
@@ -54,6 +63,7 @@ export class VideoRenderer {
   private pendingFrame: VideoFrame | null = null;
   private rafId = 0;
   private stopped = false;
+  private decodeFailed = false;
 
   /** current video size per the latest session packet; touch/scroll must use this */
   readonly screenInfo: ScreenInfo = { width: 0, height: 0 };
@@ -73,6 +83,7 @@ export class VideoRenderer {
     this.container = opts.container;
     this.stack = opts.stack;
     this.requestReset = opts.requestReset;
+    this.onDecodeFailure = opts.onDecodeFailure;
     this.resizeObserver = new ResizeObserver(() => this.fit());
     this.resizeObserver.observe(this.container);
   }
@@ -83,6 +94,8 @@ export class VideoRenderer {
     this.resetRequests = 0;
     this.resetExhaustedLogged = false;
     this.consecutiveFailures = 0;
+    this.lastConfig = null;
+    this.setDecodeFailed(false);
     this.onSourceResize(width, height);
     this.createDecoder();
     if (isConfiglessCodec(codec)) this.configure(buildConfiglessConfig(codec, width, height));
@@ -112,11 +125,14 @@ export class VideoRenderer {
       if (built) {
         if (built.displayWidth && built.displayHeight) this.onSourceResize(built.displayWidth, built.displayHeight);
         this.consecutiveFailures = 0;
+        this.setDecodeFailed(false);
         this.configure(built.config);
       }
       return;
     }
     this.inputFrames++;
+    // no usable AV1 config packet so far: the sequence header also opens every keyframe
+    if (this.codec === "av1" && this.lastConfig === null && packet.isKeyframe) this.configureFromKeyframe(packet.data);
     if (this.decoder?.state !== "configured") return;
     if (!this.seenKeyframe) {
       if (!packet.isKeyframe) {
@@ -180,16 +196,41 @@ export class VideoRenderer {
 
   // ---------------------------------------------------------------- internals
 
+  /** AV1 only: configure from the sequence header OBU inside a keyframe. */
+  private configureFromKeyframe(data: Uint8Array): void {
+    let built: DecoderConfig | null;
+    try {
+      built = buildConfigFromPacket("av1", data, this.screenInfo.width, this.screenInfo.height);
+    } catch (err) {
+      console.warn("[video] unparsable AV1 sequence header", err);
+      return;
+    }
+    if (built) this.configure(built.config);
+  }
+
   private createDecoder(): void {
     this.closeDecoder();
-    this.decoder = new VideoDecoder({
-      output: (frame) => this.onFrame(frame),
+    // callbacks of a decoder that has since been replaced are stale: they must neither tear down
+    // its successor nor count against the failure budget
+    const decoder = new VideoDecoder({
+      output: (frame) => {
+        if (decoder === this.decoder) this.onFrame(frame);
+        else frame.close();
+      },
       error: (err) => {
+        if (decoder !== this.decoder) return;
         console.warn("[video] decoder error", err);
         this.recoverDecoder();
       },
     });
+    this.decoder = decoder;
     this.seenKeyframe = false;
+  }
+
+  private setDecodeFailed(failed: boolean): void {
+    if (failed === this.decodeFailed) return;
+    this.decodeFailed = failed;
+    this.onDecodeFailure(failed);
   }
 
   private closeDecoder(): void {
@@ -227,6 +268,7 @@ export class VideoRenderer {
       }
       this.closeDecoder();
       this.clearWatchdog();
+      this.setDecodeFailed(true);
       return;
     }
     this.createDecoder();
@@ -269,6 +311,7 @@ export class VideoRenderer {
   private onFrame(frame: VideoFrame): void {
     this.clearWatchdog();
     this.consecutiveFailures = 0;
+    this.setDecodeFailed(false);
     this.decodedFrames++;
     if (this.stopped) {
       frame.close();
@@ -304,11 +347,16 @@ export class VideoRenderer {
     this.hasPicture = true;
   }
 
-  /** Size the canvas stack to fit the container, preserving the video aspect ratio. */
+  /**
+   * Publish the picture size (stream.css derives the video area's natural size from it), then
+   * size the canvas stack to fit the area, preserving the aspect ratio.
+   */
   private fit(): void {
     const vw = this.canvas.width;
     const vh = this.canvas.height;
     if (vw === 0 || vh === 0) return;
+    this.container.style.setProperty("--video-width", String(vw));
+    this.container.style.setProperty("--video-height", String(vh));
     const cw = this.container.clientWidth;
     const ch = this.container.clientHeight;
     if (cw === 0 || ch === 0) return;

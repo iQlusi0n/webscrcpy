@@ -37,6 +37,7 @@ export function mirrorPoint(p: DevicePoint, anchor: DevicePoint): DevicePoint {
   return { x: Math.max(0, 2 * anchor.x - p.x), y: Math.max(0, 2 * anchor.y - p.y) };
 }
 
+/** scrcpy-server's pointer table size (PointersState.MAX_POINTERS) */
 const MAX_TOUCH_IDS = 10;
 
 export class PointerState {
@@ -59,12 +60,12 @@ export class PointerState {
     for (const [pointerId, p] of this.active) if (p.mirror) yield pointerId;
   }
 
-  /** Lowest touch id in 0–9 not held by an active pointer; wraps to 0 when all are taken. */
-  freeTouchId(): bigint {
+  /** Lowest touch id in 0–9 not held by an active pointer; null when all are taken. */
+  freeTouchId(): bigint | null {
     const used = new Set<bigint>();
     for (const p of this.active.values()) used.add(p.id);
     for (let i = 0; i < MAX_TOUCH_IDS; i++) if (!used.has(BigInt(i))) return BigInt(i);
-    return 0n;
+    return null;
   }
 
   /**

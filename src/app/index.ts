@@ -2,14 +2,16 @@ import "./ui/theme.css";
 import "./ui/app.css";
 import type { UserSettings } from "@common/api.ts";
 import { api, errorMessage, onUnauthorized } from "./api.ts";
-import { AppContext, applyTheme, cachedTheme, cacheTheme } from "./ui/context.ts";
+import { AppContext, applyTheme, cachedTheme, cacheTheme, clearCachedTheme } from "./ui/context.ts";
 import { renderHome } from "./ui/home.ts";
 import { renderLogin } from "./ui/loginView.ts";
 import { Modal } from "./ui/modal.ts";
 
+const prefersLight = matchMedia("(prefers-color-scheme: light)");
+
 // First paint: the cached saved theme, else the OS preference (theme.css already painted that
 // before this script ran). The server's saved theme overrides it once settings load.
-applyTheme(cachedTheme() ?? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
+applyTheme(cachedTheme() ?? (prefersLight.matches ? "light" : "dark"));
 
 const rootEl = document.getElementById("app");
 if (!rootEl) throw new Error("#app missing");
@@ -32,10 +34,15 @@ async function bootstrap(): Promise<void> {
       renderLogin(root, () => void bootstrap());
       return;
     }
-    const settings: UserSettings = await api.settings.get().catch(() => ({}));
+    const saved = await api.settings.get().catch(() => null);
+    const settings: UserSettings = saved ?? {};
     if (settings.theme === "dark" || settings.theme === "light") {
       applyTheme(settings.theme);
       cacheTheme(settings.theme);
+    } else if (saved) {
+      // The server answered and holds no theme: a stale cache must not keep overriding the OS preference.
+      clearCachedTheme();
+      applyTheme(prefersLight.matches ? "light" : "dark");
     }
     ctx = new AppContext(config, settings, () => void bootstrap());
     teardown = renderHome(root, ctx);
