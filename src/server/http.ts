@@ -272,7 +272,17 @@ export class Router implements AppRouter {
     const state = await wsRoute.prepare(ctx);
     const data: WsData = { kind: url.pathname.slice("/ws/".length), state };
     if (principal.sessionKey !== undefined) data.sessionKey = principal.sessionKey;
-    if (server.upgrade(req, { data })) return undefined;
+    // Sliding session: this upgrade moved the DB expiry, so the 101 response re-issues the cookie.
+    // Without it the browser's copy keeps its old lifetime, and since the touch interval was just
+    // reset, the HTTP requests that follow would not re-issue it either.
+    const upgraded =
+      principal.renewedToken === undefined
+        ? server.upgrade(req, { data })
+        : server.upgrade(req, {
+            data,
+            headers: { "Set-Cookie": sessionCookie(principal.renewedToken, ctx.cookieAttrs) },
+          });
+    if (upgraded) return undefined;
     return jsonResponse({ error: "upgrade failed" }, 500);
   }
 

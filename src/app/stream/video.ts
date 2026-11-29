@@ -34,6 +34,8 @@ export interface VideoRendererOptions {
   requestReset(): void;
   /** true when the decoder gave up after repeated failures; false once decoding can resume */
   onDecodeFailure(failed: boolean): void;
+  /** the picture size changed (first frame, rotation); runs before the stack is fitted to it */
+  onPictureSize(width: number, height: number): void;
 }
 
 const WATCHDOG_MS = 5000;
@@ -50,6 +52,9 @@ export class VideoRenderer {
   private readonly stack: HTMLElement;
   private readonly requestReset: () => void;
   private readonly onDecodeFailure: (failed: boolean) => void;
+  private readonly onPictureSize: (width: number, height: number) => void;
+  private pictureWidth = 0;
+  private pictureHeight = 0;
   private readonly resizeObserver: ResizeObserver;
 
   private decoder: VideoDecoder | null = null;
@@ -84,6 +89,7 @@ export class VideoRenderer {
     this.stack = opts.stack;
     this.requestReset = opts.requestReset;
     this.onDecodeFailure = opts.onDecodeFailure;
+    this.onPictureSize = opts.onPictureSize;
     this.resizeObserver = new ResizeObserver(() => this.fit());
     this.resizeObserver.observe(this.container);
   }
@@ -348,15 +354,21 @@ export class VideoRenderer {
   }
 
   /**
-   * Publish the picture size (stream.css derives the video area's natural size from it), then
-   * size the canvas stack to fit the area, preserving the aspect ratio.
+   * Publish a new picture size (stream.css derives the video area's natural size from it and the
+   * session picks the toolbar side), then size the canvas stack to fit the area, preserving the
+   * aspect ratio.
    */
   private fit(): void {
     const vw = this.canvas.width;
     const vh = this.canvas.height;
     if (vw === 0 || vh === 0) return;
-    this.container.style.setProperty("--video-width", String(vw));
-    this.container.style.setProperty("--video-height", String(vh));
+    if (vw !== this.pictureWidth || vh !== this.pictureHeight) {
+      this.pictureWidth = vw;
+      this.pictureHeight = vh;
+      this.container.style.setProperty("--video-width", String(vw));
+      this.container.style.setProperty("--video-height", String(vh));
+      this.onPictureSize(vw, vh);
+    }
     const cw = this.container.clientWidth;
     const ch = this.container.clientHeight;
     if (cw === 0 || ch === 0) return;

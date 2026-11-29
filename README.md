@@ -1,5 +1,7 @@
 # webscrcpy
 
+[![CI](https://github.com/iQlusi0n/webscrcpy/actions/workflows/ci.yml/badge.svg)](https://github.com/iQlusi0n/webscrcpy/actions/workflows/ci.yml)
+
 Android screen mirroring and control from a browser. A single Bun binary pushes Genymobile's vanilla [scrcpy-server](https://github.com/Genymobile/scrcpy) to the phone over ADB and bridges its video/audio/control sockets onto one WebSocket; the browser decodes with WebCodecs and sends touch, keyboard, UHID mouse/keyboard, clipboard and files back.
 
 Inspired by [ws-scrcpy-web](https://github.com/bilbospocketses/ws-scrcpy-web) (behaviour, not code). Design records live in `docs/` — the short version: Bun, no native addons, no runtime downloads, `adb` is yours, HTTPS is your reverse proxy's job, phones over USB first.

@@ -184,6 +184,12 @@ class StreamSession implements StreamHandle {
       onDecodeFailure: (failed) => {
         this.decodeBanner.hidden = !failed;
       },
+      // a landscape picture gets the toolbar along its top edge instead of beside it (stream.css)
+      onPictureSize: (width, height) => {
+        const landscape = width > height;
+        this.root.classList.toggle("stream-landscape", landscape);
+        this.toolbar.element.setAttribute("aria-orientation", landscape ? "horizontal" : "vertical");
+      },
     });
     this.statsOverlay = new StatsOverlay(this.statsCanvas);
     const send = (bytes: Uint8Array): void => this.send(bytes);

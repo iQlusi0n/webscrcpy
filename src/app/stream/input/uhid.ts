@@ -294,11 +294,19 @@ export function mouseReport(buttons: number, dx: number, dy: number, wheel: numb
   return Uint8Array.of(buttons & 0x1f, clamp(dx), clamp(dy), clamp(wheel));
 }
 
+/**
+ * When to replay held keys and buttons after a UHID_CREATE. The device registers a new HID device
+ * asynchronously (kernel, then Android's input reader) and discards reports until it has, and
+ * scrcpy sends no "ready" signal. A report is a full state snapshot, so replaying it is harmless.
+ */
+const REPLAY_DELAYS_MS: readonly number[] = [300, 1000, 2500];
+
 export class UhidInput {
   private enabled = false;
   private modifiers = 0;
   private readonly pressed = new Set<number>();
   private mouseButtons = 0;
+  private replayTimers: number[] = [];
 
   constructor(
     private readonly send: SendControl,
@@ -329,6 +337,7 @@ export class UhidInput {
       window.removeEventListener("blur", this.onBlur);
       this.canvas.removeEventListener("click", this.onCanvasClick);
       document.removeEventListener("pointerlockchange", this.onLockChange);
+      this.cancelReplay();
       this.detachMouse();
       if (document.pointerLockElement === this.canvas) document.exitPointerLock();
       this.modifiers = 0;
@@ -350,10 +359,25 @@ export class UhidInput {
   /**
    * Send both UHID_CREATEs. Called on enable while connected, and by the session whenever a new
    * scrcpy-server starts (metadata after connect/refresh), since its UHID table starts empty.
+   * The new devices start with nothing pressed, so what is still held in the browser is replayed
+   * once they are ready; otherwise it stays up on the device until another key changes the report.
    */
   recreateDevices(): void {
     this.send(uhidCreate(UHID_KEYBOARD_ID, 0, 0, "webscrcpy keyboard", KEYBOARD_DESCRIPTOR));
     this.send(uhidCreate(UHID_MOUSE_ID, 0, 0, "webscrcpy mouse", MOUSE_DESCRIPTOR));
+    this.cancelReplay();
+    this.replayTimers = REPLAY_DELAYS_MS.map((delay) => window.setTimeout(() => this.replayHeld(), delay));
+  }
+
+  private replayHeld(): void {
+    if (!this.enabled || !this.isConnected()) return;
+    if (this.modifiers !== 0 || this.pressed.size > 0) this.sendKeyboard();
+    if (this.mouseButtons !== 0) this.send(uhidInput(UHID_MOUSE_ID, mouseReport(this.mouseButtons, 0, 0, 0)));
+  }
+
+  private cancelReplay(): void {
+    for (const timer of this.replayTimers) clearTimeout(timer);
+    this.replayTimers = [];
   }
 
   // ---------------------------------------------------------------- keyboard

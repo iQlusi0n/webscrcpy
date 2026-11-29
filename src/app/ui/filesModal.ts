@@ -484,10 +484,27 @@ export class FilesModal extends Modal {
     for (const f of files) await this.download(f);
   }
 
+  /** Uploads into the open directory. Files whose name is already listed are replaced only on request. */
   private async uploadFiles(files: File[]): Promise<void> {
     if (files.length === 0) return;
     const dir = this.path;
-    for (const file of files) {
+    const listed = new Set(this.entries.map((e) => e.name));
+    const clashing = files.filter((f) => listed.has(f.name));
+    let wanted = files;
+    if (clashing.length > 0) {
+      const what =
+        clashing.length === 1
+          ? `"${clashing[0]?.name}" already exists in ${dir}.`
+          : `${clashing.length} of these ${files.length} files already exist in ${dir}.`;
+      const rest = files.length > clashing.length ? " Skip uploads only the new ones." : "";
+      const replace = await this.askChild(
+        () => ConfirmModal.confirm("Replace?", what + rest, { ok: "Replace", cancel: "Skip", danger: true }),
+        false,
+      );
+      if (!replace) wanted = files.filter((f) => !listed.has(f.name));
+    }
+    if (wanted.length === 0) return;
+    for (const file of wanted) {
       const row = this.addTransferRow(`↑ ${file.name}`);
       try {
         await this.client.push(joinPath(dir, file.name), file, (acked) => this.setProgress(row, acked, file.size));

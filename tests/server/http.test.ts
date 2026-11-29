@@ -91,6 +91,40 @@ describe("Router.fetch", () => {
     );
     expect(again?.headers.get("set-cookie")).toBeNull();
   });
+
+  test("a WebSocket upgrade that slides the session re-issues the cookie on the 101 response", async () => {
+    const { router, security, auth } = makeRouter();
+    router.ws("/ws/devices", "auth", () => undefined, { open() {}, message() {}, close() {} });
+    auth.setPassword("correct horse");
+    const fresh = auth.login("correct horse", Date.now());
+    const stale = auth.login("correct horse", Date.now() - SESSION_TOUCH_INTERVAL_MS - 1000);
+    expect(fresh.ok && stale.ok).toBe(true);
+    if (!fresh.ok || !stale.ok) return;
+    const upgradeHeaders: (HeadersInit | undefined)[] = [];
+    const server = {
+      ...fakeServer,
+      upgrade(_req: Request, options: { headers?: HeadersInit }) {
+        upgradeHeaders.push(options.headers);
+        return true;
+      },
+    } as unknown as Server<WsData>;
+    const upgrade = (sid: string): Promise<Response | undefined> =>
+      router.fetch(
+        new Request("http://localhost:8000/ws/devices", {
+          headers: {
+            host: "localhost:8000",
+            origin: "http://localhost:8000",
+            upgrade: "websocket",
+            cookie: `${TOKEN_COOKIE}=${security.tokenValue}; ${SESSION_COOKIE}=${sid}`,
+          },
+        }),
+        server,
+      );
+    expect(await upgrade(fresh.token)).toBeUndefined();
+    expect(await upgrade(stale.token)).toBeUndefined();
+    expect(upgradeHeaders[0]).toBeUndefined(); // within the touch interval: nothing to re-issue
+    expect(new Headers(upgradeHeaders[1]).get("set-cookie")).toContain(`${SESSION_COOKIE}=${stale.token}`);
+  });
 });
 
 describe("SocketRegistry", () => {

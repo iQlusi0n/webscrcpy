@@ -1,7 +1,8 @@
 /**
  * Drag-and-drop file push onto the stream view: files dropped on the video area are pushed to
  * `/sdcard/Download/<name>` over one shared `/ws/files` client, one at a time, with a small
- * progress toast in the container.
+ * progress toast in the container. A file that already exists there is replaced only after the
+ * user says so in the toast.
  */
 import { FilesClient } from "../filesClient.ts";
 
@@ -23,6 +24,8 @@ export class DropPush {
   private destroyed = false;
   private queue: Promise<void> = Promise.resolve();
   private client: FilesClient | null = null;
+  /** settles the replace prompt that is on screen, if any */
+  private answerPrompt: ((replace: boolean) => void) | null = null;
 
   constructor(
     private readonly serial: string,
@@ -30,6 +33,7 @@ export class DropPush {
   ) {
     this.toast = document.createElement("div");
     this.toast.className = "stream-drop-toast";
+    this.toast.setAttribute("role", "status");
     this.toast.hidden = true;
     target.appendChild(this.toast);
     target.addEventListener("dragover", this.onDragOver);
@@ -44,6 +48,7 @@ export class DropPush {
     this.target.removeEventListener("dragleave", this.onDragLeave);
     this.target.removeEventListener("drop", this.onDrop);
     this.target.classList.remove("stream-drop-active");
+    this.answerPrompt?.(false);
     clearTimeout(this.toastTimer);
     this.toast.remove();
     this.client?.close();
@@ -78,16 +83,80 @@ export class DropPush {
   private async pushOne(file: File): Promise<void> {
     if (this.destroyed) return;
     const path = dropTargetPath(file.name);
-    this.showToast(`Pushing ${file.name}… 0%`, false);
+    const name = path.slice(DROP_TARGET_DIR.length + 1);
+    if ((await this.exists(path)) && !(await this.confirmReplace(name))) {
+      this.showToast(`Skipped ${name}: kept the one in ${DROP_TARGET_DIR}`, true);
+      return;
+    }
+    if (this.destroyed) return;
+    this.showToast(`Pushing ${name}… 0%`, false);
     try {
       await this.files().push(path, file, (acked) => {
         const pct = file.size === 0 ? 100 : Math.min(100, Math.floor((acked / file.size) * 100));
-        this.showToast(`Pushing ${file.name}… ${pct}%`, false);
+        this.showToast(`Pushing ${name}… ${pct}%`, false);
       });
-      this.showToast(`Pushed ${file.name} to ${DROP_TARGET_DIR}`, true);
+      this.showToast(`Pushed ${name} to ${DROP_TARGET_DIR}`, true);
     } catch (err) {
-      this.showToast(`Push of ${file.name} failed: ${err instanceof Error ? err.message : String(err)}`, true);
+      this.showToast(`Push of ${name} failed: ${err instanceof Error ? err.message : String(err)}`, true);
     }
+  }
+
+  /**
+   * Whether the target is already on the device. Any stat failure counts as "not there": the push
+   * that follows reports a real problem (unreachable device, unwritable directory) itself.
+   */
+  private async exists(path: string): Promise<boolean> {
+    try {
+      await this.files().stat(path);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Asks in the toast whether to replace an existing file. Skip, Escape and teardown answer no. */
+  private confirmReplace(name: string): Promise<boolean> {
+    if (this.destroyed) return Promise.resolve(false);
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const answer = (replace: boolean): void => {
+      this.answerPrompt = null;
+      this.toast.classList.remove("stream-drop-prompt");
+      this.toast.setAttribute("role", "status");
+      this.toast.removeEventListener("keydown", onKeyDown);
+      // back to the video area, so captured keys keep reaching the device
+      this.target.focus({ preventScroll: true });
+      resolve(replace);
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      answer(false);
+    };
+    const button = (text: string, replace: boolean): HTMLButtonElement => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "stream-drop-prompt-button";
+      b.textContent = text;
+      b.addEventListener("click", () => answer(replace));
+      return b;
+    };
+    const label = document.createElement("span");
+    label.textContent = `${name} already exists in ${DROP_TARGET_DIR}`;
+    const skip = button("Skip", false);
+    const actions = document.createElement("div");
+    actions.className = "stream-drop-prompt-actions";
+    actions.append(button("Replace", true), skip);
+    clearTimeout(this.toastTimer);
+    this.toastTimer = undefined;
+    this.toast.replaceChildren(label, actions);
+    this.toast.classList.add("stream-drop-prompt");
+    this.toast.setAttribute("role", "alertdialog");
+    this.toast.addEventListener("keydown", onKeyDown);
+    this.toast.hidden = false;
+    this.answerPrompt = answer;
+    skip.focus({ preventScroll: true });
+    return promise;
   }
 
   /** The shared /ws/files client, opened on first use and reopened after a close. */

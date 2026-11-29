@@ -80,7 +80,7 @@ Every item from `FEATURE_INVENTORY.md` Part A, judged against `DESIGN_DECISIONS.
 | Download via `exec-out cat`, 50 MB cap | CHANGE | `sync:` RECV streamed to a `ReadableStream` → browser; no cap. |
 | Bulk download (one per file, no zip) | KEEP | |
 | Recursive directory download / zip | DEFER | Gap in incumbent; add if asked. |
-| Upload (picker + drag-drop) via temp file + `adb push` | CHANGE | `sync:` SEND streamed straight from the browser upload; no temp file. Overwrite semantics kept. |
+| Upload (picker + drag-drop) via temp file + `adb push` | CHANGE | `sync:` SEND streamed straight from the browser upload; no temp file. Replacing an existing file asks first (the incumbent overwrote silently). |
 | Delete = `rm -rf` with protected-root allowlist, ≤1000 paths, 200/207/400 | KEEP | D9 rule 6. |
 | Modal base class (native `<dialog>`, stacking, `askChild`, `closeAfter`) | KEEP | |
 

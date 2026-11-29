@@ -9,7 +9,7 @@
  */
 
 .stream-root {
-  --stream-toolbar-width: 49px; /* 36 button + 2 × 6 padding + 1 border */
+  --stream-toolbar-size: 49px; /* thickness: 36 button + 2 × 6 padding + 1 border */
   display: flex;
   flex-direction: row;
   /* a flex item of the host container: stretched to its height, so a host shorter than the
@@ -21,12 +21,12 @@
   color: var(--fg, #e6e6e6);
 }
 
-/* Fixed width so the video's fit can subtract it. Its height still counts: a short (landscape)
-   picture is centred beside a full toolbar rather than hiding buttons; it scrolls only when the
-   window itself is too short. */
+/* Fixed thickness so the video's fit can subtract it. Its length still counts: the picture is
+   centred beside a full toolbar rather than hiding buttons; it scrolls only when the window
+   itself is too small. */
 .stream-toolbar {
   box-sizing: border-box;
-  width: var(--stream-toolbar-width);
+  width: var(--stream-toolbar-size);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -82,7 +82,7 @@
   --stream-fit-height: min(
     var(--stream-max-height, 100vh),
     calc(
-      (var(--stream-max-width, 100vw) - var(--stream-toolbar-width)) *
+      (var(--stream-max-width, 100vw) - var(--stream-toolbar-size)) *
       var(--video-height, 16) /
       var(--video-width, 9)
     )
@@ -90,7 +90,7 @@
   position: relative;
   flex: 0 0 auto;
   align-self: center;
-  margin-inline: auto;
+  margin: auto;
   width: calc(var(--stream-fit-height) * var(--video-width, 9) / var(--video-height, 16));
   height: var(--stream-fit-height);
   min-width: 200px;
@@ -100,6 +100,39 @@
   justify-content: center;
   overflow: hidden;
   outline: none;
+}
+
+/* Landscape picture (index.ts sets the class): the toolbar lies along the top edge, so the
+   picture gets the full width and the fit gives up the toolbar's thickness in height instead. */
+.stream-root.stream-landscape {
+  flex-direction: column;
+}
+
+.stream-landscape > .stream-toolbar {
+  flex-direction: row;
+  width: auto;
+  height: var(--stream-toolbar-size);
+  overflow: auto hidden;
+  border-right: none;
+  border-bottom: 1px solid var(--border, #2d2d33);
+}
+
+.stream-landscape .stream-toolbar-group {
+  flex-direction: row;
+}
+
+.stream-landscape .stream-toolbar-group + .stream-toolbar-group {
+  padding-top: 0;
+  padding-left: 8px;
+  border-top: none;
+  border-left: 1px solid var(--border, #2d2d33);
+}
+
+.stream-landscape > .stream-video {
+  --stream-fit-height: min(
+    calc(var(--stream-max-height, 100vh) - var(--stream-toolbar-size)),
+    calc(var(--stream-max-width, 100vw) * var(--video-height, 9) / var(--video-width, 16))
+  );
 }
 
 .stream-canvas-stack {
@@ -188,6 +221,55 @@
   overflow: hidden;
   text-overflow: ellipsis;
   pointer-events: none;
+}
+
+/* The toast as a question: "<name> already exists" with Replace / Skip. A bar across the video
+   area rather than a shrink-to-fit pill: the text wraps as text and the buttons drop to their
+   own line when the picture is narrow. */
+.stream-drop-toast.stream-drop-prompt {
+  left: 3%;
+  right: 3%;
+  transform: none;
+  max-width: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  white-space: normal;
+  pointer-events: auto;
+}
+
+.stream-drop-prompt > span {
+  flex: 1 1 12em;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.stream-drop-prompt-actions {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 8px;
+}
+
+.stream-drop-prompt-button {
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.stream-drop-prompt-button:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.stream-drop-prompt-button:focus-visible {
+  outline: 2px solid var(--accent, #4c8dff);
+  outline-offset: 1px;
 }
 
 .stream-root [hidden] {
