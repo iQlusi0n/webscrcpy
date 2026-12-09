@@ -9,7 +9,11 @@
  */
 
 .stream-root {
-  --stream-toolbar-size: 49px; /* thickness: 36 button + 2 × 6 padding + 1 border */
+  /* buttons per row beside a portrait picture, per column above a landscape one; toolbar.ts
+     raises it (1, 2, 4) when the buttons would not all be visible */
+  --stream-toolbar-lines: 1;
+  /* thickness: 36 per button, 2 between, 2 × 6 padding, 1 border */
+  --stream-toolbar-size: calc(var(--stream-toolbar-lines) * 38px + 11px);
   display: flex;
   flex-direction: row;
   /* a flex item of the host container: stretched to its height, so a host shorter than the
@@ -21,9 +25,9 @@
   color: var(--fg, #e6e6e6);
 }
 
-/* Fixed thickness so the video's fit can subtract it. Its length still counts: the picture is
-   centred beside a full toolbar rather than hiding buttons; it scrolls only when the window
-   itself is too small. */
+/* Known thickness so the video's fit can subtract it. Its length still counts: the picture is
+   centred beside a full toolbar rather than hiding buttons. toolbar.ts wraps the buttons into
+   more lines when they would not all be visible; only past four lines does it scroll. */
 .stream-toolbar {
   box-sizing: border-box;
   width: var(--stream-toolbar-size);
@@ -39,8 +43,8 @@
 }
 
 .stream-toolbar-group {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(var(--stream-toolbar-lines), 36px);
   gap: 2px;
 }
 
@@ -93,8 +97,10 @@
   margin: auto;
   width: calc(var(--stream-fit-height) * var(--video-width, 9) / var(--video-height, 16));
   height: var(--stream-fit-height);
+  /* a floor for the moment before the first picture, never above what the fit allows: in a very
+     short window a fixed 200px pushed the bottom of the picture out of the host */
   min-width: 200px;
-  min-height: 200px;
+  min-height: min(200px, var(--stream-fit-height));
   display: flex;
   align-items: center;
   justify-content: center;
@@ -118,7 +124,10 @@
 }
 
 .stream-landscape .stream-toolbar-group {
-  flex-direction: row;
+  grid-template-columns: none;
+  grid-template-rows: repeat(var(--stream-toolbar-lines), 36px);
+  grid-auto-flow: column;
+  grid-auto-columns: 36px;
 }
 
 .stream-landscape .stream-toolbar-group + .stream-toolbar-group {

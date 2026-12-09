@@ -47,9 +47,16 @@ function icon(name: string): string {
   return `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] ?? ""}</svg>`;
 }
 
+/** Lines (columns beside a portrait picture, rows above a landscape one) the toolbar may use. */
+const LINE_OPTIONS: readonly number[] = [1, 2, 4];
+
+export type ToolbarOrientation = "vertical" | "horizontal";
+
 export class Toolbar {
   readonly element: HTMLElement;
   private readonly toggles: Record<ToggleName, HTMLButtonElement>;
+  private readonly resizeObserver: ResizeObserver;
+  private reflowFrame = 0;
 
   constructor(
     initial: ToolbarToggles,
@@ -59,6 +66,12 @@ export class Toolbar {
     this.element.className = "stream-toolbar";
     this.element.setAttribute("role", "toolbar");
     this.element.setAttribute("aria-orientation", "vertical");
+    // Reflow outside the observer's delivery: changing the observed size inside it raises a
+    // "ResizeObserver loop" error event on the page.
+    this.resizeObserver = new ResizeObserver(() => {
+      if (!this.reflowFrame) this.reflowFrame = requestAnimationFrame(() => this.reflow());
+    });
+    this.resizeObserver.observe(this.element);
 
     const keys = this.group();
     keys.append(
@@ -88,6 +101,37 @@ export class Toolbar {
       stats: this.toggleButton("Show stats", "stats", "stats", initial.stats),
     };
     toggles.append(this.toggles.keyboard, this.toggles.uhid, this.toggles.dpad, this.toggles.stats);
+  }
+
+  /** Beside a portrait picture (vertical) or along the top of a landscape one (horizontal). */
+  setOrientation(orientation: ToolbarOrientation): void {
+    this.element.setAttribute("aria-orientation", orientation);
+    this.reflow();
+  }
+
+  destroy(): void {
+    this.resizeObserver.disconnect();
+    cancelAnimationFrame(this.reflowFrame);
+  }
+
+  /**
+   * Use the fewest lines in which every button is visible. The count goes on the stream root as
+   * `--stream-toolbar-lines`, since stream.css derives both the toolbar's thickness and the room
+   * left for the picture from it. More lines never make the picture's other side longer, so the
+   * choice settles: it cannot flip back and forth between two counts.
+   */
+  private reflow(): void {
+    this.reflowFrame = 0;
+    const root = this.element.parentElement;
+    if (!root) return;
+    const horizontal = this.element.getAttribute("aria-orientation") === "horizontal";
+    for (const lines of LINE_OPTIONS) {
+      root.style.setProperty("--stream-toolbar-lines", String(lines));
+      const overflows = horizontal
+        ? this.element.scrollWidth > this.element.clientWidth + 1
+        : this.element.scrollHeight > this.element.clientHeight + 1;
+      if (!overflows) break;
+    }
   }
 
   /** Reflect state without firing the callback. */

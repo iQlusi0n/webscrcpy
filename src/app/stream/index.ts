@@ -190,7 +190,7 @@ class StreamSession implements StreamHandle {
       onPictureSize: (width, height) => {
         const landscape = width > height;
         this.root.classList.toggle("stream-landscape", landscape);
-        this.toolbar.element.setAttribute("aria-orientation", landscape ? "horizontal" : "vertical");
+        this.toolbar.setOrientation(landscape ? "horizontal" : "vertical");
       },
     });
     this.statsOverlay = new StatsOverlay(this.statsCanvas);
@@ -360,6 +360,7 @@ class StreamSession implements StreamHandle {
   /** Everything that must stop once the stream is over: media, input handlers, decoder, file drops. */
   private teardown(): void {
     this.teardownMedia();
+    this.toolbar.destroy();
     this.touch.destroy();
     this.dpad.destroy();
     this.keyboard.destroy();
