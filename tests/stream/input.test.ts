@@ -6,7 +6,7 @@ import { dpadKeyForWheel } from "../../src/app/stream/input/dpad.ts";
 import { AndroidKey, CODE_TO_KEYCODE } from "../../src/app/stream/input/keycodes.ts";
 import { mirrorPoint } from "../../src/app/stream/input/pointerState.ts";
 import { TextOutbox, textForKey } from "../../src/app/stream/input/text.ts";
-import { mapToDevice, wheelToScroll } from "../../src/app/stream/input/touch.ts";
+import { mapToDevice, notchesToScroll, wheelToNotches } from "../../src/app/stream/input/touch.ts";
 import {
   CODE_TO_HID_USAGE,
   DOM_BUTTON_TO_HID,
@@ -35,9 +35,13 @@ describe("touch mapping", () => {
     expect(mapToDevice(9, 20, rect, screen)).toBeNull();
   });
 
-  test("wheel → scroll: divisor 128, clamped, wheel-down scrolls negative", () => {
-    expect(wheelToScroll(0, 64)).toEqual({ hscroll: 0, vscroll: -0.5 });
-    expect(wheelToScroll(-1000, -1000)).toEqual({ hscroll: -1, vscroll: 1 });
+  test("one wheel notch is one Android notch, whatever unit the browser reports it in", () => {
+    expect(wheelToNotches(0, 100)).toEqual({ h: 0, v: -1 }); // Chrome: pixels; wheel-down scrolls negative
+    expect(wheelToNotches(0, 3, 1)).toEqual({ h: 0, v: -1 }); // Firefox: 3 lines
+    expect(wheelToNotches(-50, 0)).toEqual({ h: -0.5, v: 0 }); // trackpads: fractions
+    // scrcpy's wire value is notches / 16; one notch used to go out as 12 of them
+    expect(notchesToScroll(1)).toBe(1 / 16);
+    expect(notchesToScroll(-40)).toBe(-1);
   });
 
   test("mirrorPoint reflects through the anchor", () => {

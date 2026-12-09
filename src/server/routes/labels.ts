@@ -6,7 +6,7 @@ import { jsonResponse, type Router } from "../http.ts";
 
 const MAX_LABEL_LENGTH = 64;
 
-export function registerLabelRoutes(router: Router, stores: Stores): void {
+export function registerLabelRoutes(router: Router, stores: Stores, onChange: (serial: string) => void): void {
   router.coreRoute("GET", "/api/devices/labels", "auth", () => jsonResponse(stores.labels.all()));
 
   router.coreRoute("PUT", "/api/devices/labels", "auth", async (ctx) => {
@@ -17,6 +17,7 @@ export function registerLabelRoutes(router: Router, stores: Stores): void {
     if (label.length > MAX_LABEL_LENGTH || [...label].some((ch) => ch.charCodeAt(0) < 0x20))
       throw new HttpError(400, "invalid label");
     stores.labels.set(body.serial, label);
+    onChange(body.serial);
     return jsonResponse(stores.labels.all());
   });
 }

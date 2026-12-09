@@ -36,8 +36,20 @@ export class AdbService {
   constructor(
     client: AdbServerClient,
     private readonly log: Logger,
+    /** the adb binary whose daemon this process may start; undefined for an external ADB_SERVER */
+    private readonly daemonPath?: string,
   ) {
     this.client = client;
+  }
+
+  /**
+   * Start the adb daemon again after it went away (it crashed, or another tool ran
+   * `adb kill-server`): without it nothing here works and nobody else will bring it back.
+   * Returns why it could not, or undefined when it is running or not ours to run.
+   */
+  async restartDaemon(): Promise<string | undefined> {
+    if (this.daemonPath === undefined) return undefined;
+    return startDaemon(this.daemonPath, this.log);
   }
 
   cacheFor(serial: string): DeviceCache {
@@ -197,10 +209,27 @@ export async function startAdbService(config: AppConfig, log: Logger): Promise<A
     }
   }
   log.info(`adb server ${spec.host}:${spec.port} protocol version ${version}${adbPath ? ` (${adbPath})` : ""}`);
-  return { service: new AdbService(client, log), status: { ok: true, path: adbPath, version: String(version) } };
+  const daemonPath = external ? undefined : adbPath;
+  return {
+    service: new AdbService(client, log, daemonPath),
+    status: { ok: true, path: adbPath, version: String(version) },
+  };
 }
 
 export function describe(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+/** The client library's wording for "the device went away mid-conversation". */
+const CONNECTION_LOST =
+  /^(ExactReadable ended|Socket ended without exit message|This socket has been ended by the other party)$/;
+
+export function isConnectionLost(error: unknown): boolean {
+  return CONNECTION_LOST.test(describe(error));
+}
+
+/** `describe` for text shown to the user: library jargon for a lost device becomes plain words. */
+export function describeForUser(error: unknown): string {
+  return isConnectionLost(error) ? "the connection to the device was lost" : describe(error);
 }

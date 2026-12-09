@@ -52,6 +52,8 @@ function fakeSync(): FakeSync {
       fake.writeCalls += 1;
       return fake.writeDone.promise;
     },
+    // a download that never delivers: it holds the socket until cancelled
+    read: () => new ReadableStream<Uint8Array>(),
     async dispose() {
       fake.disposed += 1;
     },
@@ -62,6 +64,8 @@ function fakeSync(): FakeSync {
 interface Harness {
   sent: FilesResponse[];
   syncs: FakeSync[];
+  /** called for every `sync:` socket the endpoint opens, before it is used */
+  hooks: { onSync?: (fake: FakeSync) => void };
   /** resolve to let `getAdb` complete */
   gate: Deferred<void>;
   send(request: object): Promise<void>;
@@ -81,6 +85,7 @@ function harness(): Harness {
   const log = { info() {}, warn() {}, error() {}, debug() {} };
   const services = { log: () => log } as unknown as AppServices;
   const syncs: FakeSync[] = [];
+  const hooks: Harness["hooks"] = {};
   const gate = deferred<void>();
   const service = {
     getAdb: async () => {
@@ -88,6 +93,7 @@ function harness(): Harness {
       return {
         sync: async () => {
           const next = fakeSync();
+          hooks.onSync?.(next);
           syncs.push(next);
           return next.sync;
         },
@@ -117,6 +123,7 @@ function harness(): Harness {
   return {
     sent,
     syncs,
+    hooks,
     gate,
     async send(request) {
       await handlers.message(ws, JSON.stringify(request));
@@ -188,15 +195,13 @@ describe("/ws/files sync lifecycle", () => {
     expect(h.sent.at(-1)).toMatchObject({ id: 5, type: "stat" });
   });
 
-  test("an operation queued behind a cancelled transfer is failed instead of hanging", async () => {
+  test("a transfer queued behind a cancelled one is failed instead of hanging", async () => {
     const h = harness();
     h.gate.resolve();
     await h.send({ id: 4, op: "push", path: "/sdcard/up.bin", size: 10 });
-    const first = h.syncs[0];
-    if (!first) throw new Error("no sync");
-    // the stat waits on the sync socket the push is holding; its lstat never answers
-    first.lstatResults.push(new Promise<AdbSyncStat>(() => undefined));
-    await h.send({ id: 5, op: "stat", path: "/sdcard/a" });
+    // the download waits on the socket the upload is holding
+    await h.send({ id: 5, op: "pull", path: "/sdcard/a" });
+    expect(h.syncs).toHaveLength(1);
     expect(h.sent.filter((m) => m.id === 5)).toEqual([]);
 
     await h.send({ id: 4, op: "cancel" });
@@ -204,8 +209,99 @@ describe("/ws/files sync lifecycle", () => {
 
     // the id is free again and runs on a fresh socket
     await h.send({ id: 5, op: "stat", path: "/sdcard/a" });
-    expect(h.syncs).toHaveLength(2);
     expect(h.sent.at(-1)).toMatchObject({ id: 5, type: "stat" });
+  });
+
+  test("browsing does not wait behind a transfer", async () => {
+    const h = harness();
+    h.gate.resolve();
+    await h.send({ id: 4, op: "push", path: "/sdcard/up.bin", size: 10 });
+    await h.send({ id: 5, op: "stat", path: "/sdcard/a" });
+    // answered while the upload is still open, from a socket of its own
+    expect(h.sent.at(-1)).toMatchObject({ id: 5, type: "stat" });
+    expect(h.syncs.map((s) => [s.writeCalls, s.lstatCalls.length])).toEqual([
+      [1, 0],
+      [0, 1],
+    ]);
+  });
+
+  test("a socket that died while idle is replaced and the request repeated", async () => {
+    const h = harness();
+    h.gate.resolve();
+    await h.send({ id: 1, op: "stat", path: "/sdcard/a" });
+    // the device dropped off and came back: the kept socket is dead, a new one works
+    h.syncs[0]?.lstatResults.push(new Error("This socket has been ended by the other party"));
+    await h.send({ id: 2, op: "stat", path: "/sdcard/a" });
+    expect(h.sent.map((m) => [m.id, m.type])).toEqual([
+      [1, "stat"],
+      [2, "stat"],
+    ]);
+    expect(h.syncs.map((s) => s.disposed)).toEqual([1, 0]);
+  });
+
+  test("an upload is not started on a socket that died after the previous transfer", async () => {
+    const h = harness();
+    h.gate.resolve();
+    await h.send({ id: 1, op: "push", path: "/sdcard/a.bin", size: 3 });
+    await h.binary(1, 3);
+    h.syncs[0]?.writeDone.resolve();
+    await h.send({ id: 1, op: "push-end" });
+    expect(h.sent.at(-1)).toEqual({ id: 1, type: "done" });
+
+    h.syncs[0]?.lstatResults.push(new Error("ExactReadable ended"));
+    await h.send({ id: 2, op: "push", path: "/sdcard/b.bin", size: 3 });
+    await h.flush();
+    // the browser is told to send only once a working socket is there
+    expect(h.sent.at(-1)).toEqual({ id: 2, type: "ready" });
+    expect(h.syncs.map((s) => s.writeCalls)).toEqual([1, 1]);
+  });
+
+  test("a device that is really gone is reported once, in plain words", async () => {
+    const h = harness();
+    h.gate.resolve();
+    h.hooks.onSync = (fake) => fake.lstatResults.push(new Error("ExactReadable ended"));
+    await h.send({ id: 1, op: "stat", path: "/sdcard/a" });
+    await h.flush(); // the repeat opens a second socket
+    expect(h.sent).toEqual([{ id: 1, type: "error", message: "the connection to the device was lost" }]);
+    expect(h.syncs).toHaveLength(2); // one repeat, not a loop
+  });
+
+  test("a refusal by the device is not repeated", async () => {
+    const h = harness();
+    h.gate.resolve();
+    h.hooks.onSync = (fake) => fake.lstatResults.push(new Error("Permission denied"));
+    await h.send({ id: 1, op: "stat", path: "/data/secret" });
+    expect(h.sent).toEqual([{ id: 1, type: "error", message: "Permission denied" }]);
+    expect(h.syncs).toHaveLength(1);
+  });
+
+  test("an upload must be exactly as long as it announced", async () => {
+    const h = harness();
+    h.gate.resolve();
+    await h.send({ id: 4, op: "push", path: "/sdcard/long.bin", size: 10 });
+    await h.binary(4, 11);
+    expect(h.sent.at(-1)).toEqual({
+      id: 4,
+      type: "error",
+      message: "upload is larger than the 10 bytes it announced",
+    });
+
+    await h.send({ id: 5, op: "push", path: "/sdcard/short.bin", size: 10 });
+    await h.binary(5, 4);
+    await h.send({ id: 5, op: "push-end" });
+    expect(h.sent.at(-1)).toEqual({ id: 5, type: "error", message: "upload ended after 4 of 10 bytes" });
+    // neither is left to pass for a complete file: both sockets were dropped mid-transfer
+    expect(h.syncs.map((s) => s.disposed)).toEqual([1, 1]);
+  });
+
+  test("a refused request is answered under its own id", async () => {
+    const h = harness();
+    h.gate.resolve();
+    await h.send({ id: 9, op: "list", path: "not/absolute" });
+    await h.send({ id: 10, op: "push", path: "/sdcard/x", size: 1.5 });
+    await h.send({ id: 11, op: "format" });
+    expect(h.sent).toEqual([9, 10, 11].map((id) => ({ id, type: "error", message: "malformed request" })));
+    expect(h.syncs).toEqual([]);
   });
 
   test("an uploader that ignores the ack window is failed, not buffered without bound", async () => {

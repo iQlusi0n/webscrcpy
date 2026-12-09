@@ -589,7 +589,9 @@ async function main(): Promise<void> {
     // every step from here drives the UI; on a lock screen they would fail one by one with odd errors
     if ((await shell.run("dumpsys window | grep -m1 -i isKeyguardShowing")).includes("=true"))
       throw new Error("the device is on its lock screen: unlock it and run again");
-    s.control(startApp(SETTINGS_PACKAGE));
+    // "+" makes scrcpy force-stop it first: a Settings task left on a sub-page would send the
+    // touch step's BACK to that page instead of the list
+    s.control(startApp(`+${SETTINGS_PACKAGE}`));
     await waitForFocus(shell, "START_APP did not open Settings", (focus) => focus.includes(SETTINGS_PACKAGE));
     const text = `webscrcpy-smoke-${randomBytes(3).toString("hex")}`;
     const from = s.log.events.length;

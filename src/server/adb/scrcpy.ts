@@ -42,7 +42,7 @@ import {
   serializeServerOptions,
 } from "./options.ts";
 import { audioEncodersFor } from "./probe.ts";
-import { type AdbService, describe } from "./service.ts";
+import { type AdbService, describe, describeForUser } from "./service.ts";
 import { ReverseTunnel } from "./tunnel.ts";
 import { closeWith, LiveSockets } from "./ws.ts";
 
@@ -51,6 +51,8 @@ const FORWARD_CONNECT_DEADLINE_MS = 120_000;
 const FORWARD_RETRY_MS = 150;
 const STALL_TIMEOUT_MS = 8_000;
 const STALL_RETRY_MS = 2_000;
+/** how long a failed start waits for scrcpy-server to say why */
+const STARTUP_ERROR_WAIT_MS = 500;
 const STALL_MAX_RESETS = 3;
 /** CONTROL frames accepted before the control socket exists (flushed after METADATA). */
 const PENDING_CONTROL_MAX = 64;
@@ -79,6 +81,11 @@ class StreamSession {
   private stallResets = 0;
   /** set by `release()`; settles when the device-side cleanup has been sent */
   private released: Promise<void> | undefined;
+  /** scrcpy-server's output pump; settles once the process closed its output */
+  private output: Promise<void> | undefined;
+  /** last `ERROR:` line scrcpy-server printed while starting up */
+  private startupError: string | undefined;
+  private up = false;
   private width = 0;
   private height = 0;
 
@@ -152,7 +159,7 @@ class StreamSession {
         this.teardownDevice();
         return;
       }
-      void this.teeOutput(process);
+      this.output = this.teeOutput(process);
       const onServerExit = (): void => {
         if (this.released) return;
         this.log.warn(`${serial}: scrcpy-server exited`);
@@ -204,6 +211,7 @@ class StreamSession {
       };
       if (this.options.videoEncoder !== undefined) metadata.videoEncoder = this.options.videoEncoder;
       this.ws.send(buildJsonFrame(ChannelId.METADATA, metadata));
+      this.up = true;
       this.log.info(
         `${serial}: stream up (${deviceName}, ${metadata.videoCodec} ${this.width}x${this.height}, audio ${audioCodecName})`,
       );
@@ -223,8 +231,13 @@ class StreamSession {
       }
     } catch (error) {
       if (this.released) return;
-      this.log.warn(`${serial}: stream failed: ${describe(error)}`);
-      this.fail(describe(error));
+      // A server that refuses its options says why on its output and exits, which we only see as
+      // a closed socket ("ExactReadable ended"). Give the output a moment to arrive and report
+      // that reason instead: "Display 99 not found", "Video encoder 'x' for h264 not found".
+      if (!this.up && this.output) await Promise.race([this.output, Bun.sleep(STARTUP_ERROR_WAIT_MS)]);
+      const reason = (!this.up && this.startupError) || describeForUser(error);
+      this.log.warn(`${serial}: stream failed: ${reason}`);
+      this.fail(reason);
     }
   }
 
@@ -277,8 +290,10 @@ class StreamSession {
     if (!line.trim()) return;
     const match = /^\[server\] (DEBUG|INFO|WARN|ERROR): (.*)$/.exec(line);
     const text = `${this.options.serial} [device] ${match?.[2] ?? line}`;
-    if (match?.[1] === "ERROR") this.log.error(text);
-    else if (match?.[1] === "WARN") this.log.warn(text);
+    if (match?.[1] === "ERROR") {
+      if (!this.up) this.startupError = match[2];
+      this.log.error(text);
+    } else if (match?.[1] === "WARN") this.log.warn(text);
     else if (match?.[1] === "DEBUG") this.log.debug(text);
     else this.log.info(text);
   }

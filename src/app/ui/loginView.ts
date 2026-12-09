@@ -1,4 +1,21 @@
-import { api, errorMessage } from "../api.ts";
+import type { LoginResponse } from "@common/api.ts";
+import { ApiError, api, errorMessage } from "../api.ts";
+
+/**
+ * Sign in. A 403 here means the page's request token is stale: the server was restarted while
+ * this form was open, and the token is per launch. Loading the document again issues a fresh
+ * one (an HttpOnly cookie), so that is done once and the sign-in repeated, instead of leaving
+ * the user at "missing or invalid token" until they think of reloading.
+ */
+async function signIn(password: string): Promise<LoginResponse> {
+  try {
+    return await api.auth.login({ password });
+  } catch (err) {
+    if (!(err instanceof ApiError) || err.status !== 403) throw err;
+    await fetch("/", { credentials: "include", cache: "no-store" });
+    return api.auth.login({ password });
+  }
+}
 
 /** Full-page password form; `onSuccess` is invoked after a 200 so the caller can re-bootstrap. */
 export function renderLogin(root: HTMLElement, onSuccess: () => void): void {
@@ -44,14 +61,17 @@ export function renderLogin(root: HTMLElement, onSuccess: () => void): void {
     submit.disabled = true;
     void (async () => {
       try {
-        const res = await api.auth.login({ password: input.value });
+        const res = await signIn(input.value);
         if (res.ok) {
           onSuccess();
           return;
         }
         if (res.reason === "locked") {
           const secs = Math.max(1, Math.ceil((res.retryAfterMs ?? 0) / 1000));
-          error.textContent = `locked (retry in ${secs}s)`;
+          error.textContent =
+            secs >= 120
+              ? `too many attempts: try again in ${Math.ceil(secs / 60)} min`
+              : `too many attempts: try again in ${secs} s`;
         } else {
           error.textContent = "invalid password";
         }

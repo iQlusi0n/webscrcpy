@@ -60,9 +60,12 @@ export class StaticFiles {
     if (e) return e.blob;
     const abs = resolve(this.dir, `.${relPath}`);
     if (!abs.startsWith(this.dir)) return null;
-    const file = Bun.file(abs);
-    if (!(await file.exists())) return null;
-    return file;
+    try {
+      const file = Bun.file(abs);
+      return (await file.exists()) ? file : null;
+    } catch {
+      return null; // a name the filesystem refuses (ENAMETOOLONG) is simply not a file we serve
+    }
   }
 
   /** Null when the path does not map to a file (so the caller can 404). */

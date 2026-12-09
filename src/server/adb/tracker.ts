@@ -96,6 +96,12 @@ export class DeviceTracker {
     return [...this.devices.values()];
   }
 
+  /** Send a known device to every listener again (its label, which is not kept here, changed). */
+  announce(serial: string): void {
+    const device = this.devices.get(serial);
+    if (device) this.emit({ type: "device", device });
+  }
+
   subscribe(listener: DeviceListener): () => void {
     this.listeners.add(listener);
     if (this.listeners.size === 1) this.startScreenPoll();
@@ -242,7 +248,7 @@ export class DeviceTracker {
     if (!this.daemonOk || this.stopped) return;
     this.daemonOk = false;
     this.log.error(`adb device tracking lost: ${error.message}`);
-    this.emit({ type: "adb", ok: false, message: error.message });
+    this.emit({ type: "adb", ok: false, message: "lost contact with the adb server; trying to bring it back" });
     for (const serial of [...this.devices.keys()]) {
       this.devices.delete(serial);
       this.service.drop(serial);
@@ -262,13 +268,16 @@ export class DeviceTracker {
       }
       try {
         await this.start();
-        this.daemonOk = true;
-        this.log.info("adb device tracking restored");
-        this.emit({ type: "adb", ok: true });
-        return;
       } catch (error) {
         this.log.debug(`adb still unreachable: ${describe(error)}`);
+        const failure = await this.service.restartDaemon();
+        if (failure !== undefined) this.log.warn(failure);
+        continue;
       }
+      this.daemonOk = true;
+      this.log.info("adb device tracking restored");
+      this.emit({ type: "adb", ok: true });
+      return;
     }
   }
 }
@@ -276,6 +285,7 @@ export class DeviceTracker {
 export function registerDevicesWs(router: AppRouter, tracker: DeviceTracker, services: AppServices): void {
   // nothing to release device-side; tracked so shutdown closes them with GOING_AWAY like the other routes
   const live = new LiveSockets(services, () => undefined);
+  services.onLabelChange((serial) => tracker.announce(serial));
   router.ws("/ws/devices", "auth", () => undefined, {
     open(ws: AppSocket) {
       live.add(ws);

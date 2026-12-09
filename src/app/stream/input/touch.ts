@@ -42,15 +42,27 @@ export function mapToDevice(
   return { x: Math.floor(x + 1e-6), y: Math.floor(y + 1e-6) };
 }
 
-export const SCROLL_DIVISOR = 128;
+/** Wheel distance of one detent ("notch"): what Chrome reports per click, and Firefox as 3 lines. */
+const PIXELS_PER_NOTCH = 100;
+const PIXELS_PER_LINE = PIXELS_PER_NOTCH / 3;
+const PIXELS_PER_PAGE = 800;
+/** scrcpy carries scroll as notches / 16, clamped to [-1, 1] (control_msg.c); Android gets notches. */
+const MAX_NOTCHES = 16;
 export const SCROLL_THROTTLE_MS = 30;
 
-/** Browser wheel deltas → scrcpy scroll amounts in [-1,1]; wheel-down scrolls content up (negative). */
-export function wheelToScroll(deltaX: number, deltaY: number): { hscroll: number; vscroll: number } {
-  return {
-    hscroll: Math.max(-1, Math.min(1, deltaX / SCROLL_DIVISOR)),
-    vscroll: Math.max(-1, Math.min(1, -deltaY / SCROLL_DIVISOR)),
-  };
+/**
+ * Browser wheel event → wheel notches, the unit Android scrolls by. Wheel-down scrolls content up
+ * (negative). Trackpads give fractions of a notch, which Android accepts.
+ */
+export function wheelToNotches(deltaX: number, deltaY: number, deltaMode = 0): { h: number; v: number } {
+  const pixels = deltaMode === 1 ? PIXELS_PER_LINE : deltaMode === 2 ? PIXELS_PER_PAGE : 1;
+  // `+ 0` turns the -0 of a resting axis into 0
+  return { h: (deltaX * pixels) / PIXELS_PER_NOTCH + 0, v: (-deltaY * pixels) / PIXELS_PER_NOTCH + 0 };
+}
+
+/** Notches → the [-1, 1] value of INJECT_SCROLL_EVENT. */
+export function notchesToScroll(notches: number): number {
+  return Math.max(-1, Math.min(1, notches / MAX_NOTCHES));
 }
 
 const BUTTON_TO_MOTION: Record<number, number> = {
@@ -77,7 +89,7 @@ export class TouchInput {
   private readonly pointers = new PointerState();
   private mouseButtons = 0;
   private lastScrollAt = 0;
-  private pendingScroll: { x: number; y: number; hscroll: number; vscroll: number } | null = null;
+  private pendingScroll: { x: number; y: number; h: number; v: number } | null = null;
   private scrollTimer: number | undefined;
 
   constructor(opts: TouchInputOptions) {
@@ -222,8 +234,11 @@ export class TouchInput {
     e.preventDefault();
     const point = this.toDevice(e);
     if (!point) return;
-    const { hscroll, vscroll } = wheelToScroll(e.deltaX, e.deltaY);
-    this.pendingScroll = { x: point.x, y: point.y, hscroll, vscroll };
+    // add up what arrives between two sends: a trackpad fires many small deltas per frame, and
+    // keeping only the last one would lose most of the distance
+    const { h, v } = wheelToNotches(e.deltaX, e.deltaY, e.deltaMode);
+    const pending = this.pendingScroll;
+    this.pendingScroll = { x: point.x, y: point.y, h: h + (pending?.h ?? 0), v: v + (pending?.v ?? 0) };
     const now = performance.now();
     const wait = SCROLL_THROTTLE_MS - (now - this.lastScrollAt);
     if (wait <= 0) {
@@ -277,8 +292,8 @@ export class TouchInput {
         y: s.y,
         screenWidth: this.screen.width,
         screenHeight: this.screen.height,
-        hscroll: s.hscroll,
-        vscroll: s.vscroll,
+        hscroll: notchesToScroll(s.h),
+        vscroll: notchesToScroll(s.v),
         buttons: this.mouseButtons,
       }),
     );

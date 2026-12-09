@@ -15,7 +15,7 @@ import {
   type Logger,
   type RequestContext,
 } from "../app.ts";
-import { type AdbService, describe } from "./service.ts";
+import { type AdbService, describe, describeForUser } from "./service.ts";
 import { closeWith, LiveSockets } from "./ws.ts";
 
 const TERMINAL_TYPE = "xterm-256color";
@@ -102,7 +102,7 @@ async function startPty(
   } catch (error) {
     if (state.closed) return;
     state.closed = true;
-    closeWith(ws, WsClose.SESSION_FAILED, describe(error));
+    closeWith(ws, WsClose.SESSION_FAILED, describeForUser(error));
   }
 }
 
@@ -151,7 +151,7 @@ export function registerShell(router: AppRouter, service: AdbService, services: 
             if (state.closed) return;
             log.warn(`${state.serial}: shell failed: ${describe(error)}`);
             closeShell(state);
-            closeWith(ws, WsClose.SESSION_FAILED, describe(error));
+            closeWith(ws, WsClose.SESSION_FAILED, describeForUser(error));
           });
         } else {
           if (state.pty instanceof AdbShellProtocolPtyProcess)

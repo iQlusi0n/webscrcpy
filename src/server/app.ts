@@ -95,6 +95,8 @@ export interface AppServices {
   log(tag: string): Logger;
   /** device labels (single operator, so not per-user) */
   labels(): Record<string, string>;
+  /** Called with the serial whenever a label is set or cleared, so open device lists follow. */
+  onLabelChange(listener: (serial: string) => void): void;
   /** absolute path to the scrcpy-server jar to push (bundled asset or override) */
   scrcpyServerPath(): Promise<string>;
   /** Registers cleanup (e.g. `adb reverse` removal) that shutdown awaits (5 s cap) before the DB backup. */

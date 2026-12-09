@@ -5,7 +5,8 @@ import {
   parseWmDensity,
   parseWmSize,
 } from "../../src/server/adb/probe.ts";
-import { isSleepWakeAction, parseScreenStateOutput } from "../../src/server/adb/routes.ts";
+import { isConnectedReply, isSleepWakeAction, parseScreenStateOutput } from "../../src/server/adb/routes.ts";
+import { describeForUser } from "../../src/server/adb/service.ts";
 import { classifyKind, parseDeviceDetails, parseScreenState } from "../../src/server/adb/tracker.ts";
 
 describe("wm parsers", () => {
@@ -25,6 +26,29 @@ describe("isSleepWakeAction", () => {
     for (const bad of ["constructor", "__proto__", "toString", "", 1, undefined, null, {}]) {
       expect(isSleepWakeAction(bad)).toBe(false);
     }
+  });
+});
+
+describe("adb replies in the user's words", () => {
+  test("adb reports a successful connect as a message, which is not a failure", () => {
+    expect(isConnectedReply("connected to 192.168.1.20:5555")).toBe(true);
+    // an address without a port is listed under its full name: adb answers "already connected"
+    expect(isConnectedReply("already connected to localhost:5555")).toBe(true);
+    expect(isConnectedReply("failed to connect to '10.0.0.1:5555': Connection refused")).toBe(false);
+    expect(isConnectedReply("cannot resolve host 'connected to x'")).toBe(false);
+  });
+
+  test("a lost device is described without the client library's wording", () => {
+    for (const jargon of [
+      "ExactReadable ended",
+      "Socket ended without exit message",
+      "This socket has been ended by the other party",
+    ]) {
+      expect(describeForUser(new Error(jargon))).toBe("the connection to the device was lost");
+    }
+    // the device's own reasons pass through untouched
+    expect(describeForUser(new Error("Permission denied"))).toBe("Permission denied");
+    expect(describeForUser("No such file or directory")).toBe("No such file or directory");
   });
 });
 

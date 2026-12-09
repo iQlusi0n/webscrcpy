@@ -192,7 +192,7 @@ Types 18–22 are new in 5.0 relative to 4.x; the incumbent (written against 4.x
 u16fp(f)  : f ∈ [0,1]  → u = f * 65536; u >= 0xFFFF ? 0xFFFF : u     (pressure)
 i16fp(f)  : f ∈ [-1,1] → i = f * 32768; i >= 0x7FFF ? 0x7FFF : i     (scroll)
 ```
-Scroll: the desktop client accepts raw wheel values in `[-16, 16]`, divides by 16, clamps to `[-1,1]`, then `i16fp`. A browser client should pick its own divisor (the incumbent uses 128 for slower scrolling over latent links) — the device only sees the normalized i16.
+Scroll: the unit is wheel notches. The desktop client takes SDL's wheel value (1 per notch, fractions from a trackpad) in `[-16, 16]`, divides by 16, clamps to `[-1,1]`, then `i16fp`; the server multiplies by 16 again and hands Android the notches as `AXIS_VSCROLL`/`AXIS_HSCROLL`. A browser client must first turn its pixels or lines into notches (about 100 px or 3 lines each): dividing pixel deltas straight into `[-1,1]` sends a dozen notches for every one turned.
 
 ### 4.2 Constants
 

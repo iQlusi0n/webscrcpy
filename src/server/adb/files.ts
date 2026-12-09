@@ -1,6 +1,7 @@
 /**
- * `/ws/files?serial=…` — file browser over ADB `sync:` (list/stat/pull/push). One AdbSync per
- * socket; one in-flight operation per request id. Wire shapes: protocol.ts FilesRequest/Response.
+ * `/ws/files?serial=…` — file browser over ADB `sync:` (list/stat/pull/push). Two AdbSync per
+ * socket (browsing, transfers); one in-flight operation per request id. Wire shapes:
+ * protocol.ts FilesRequest/Response.
  */
 
 import {
@@ -23,7 +24,7 @@ import {
   type Logger,
   type RequestContext,
 } from "../app.ts";
-import { type AdbService, describe } from "./service.ts";
+import { type AdbService, describeForUser, isConnectionLost } from "./service.ts";
 import { DrainWaiter, LiveSockets } from "./ws.ts";
 
 const PULL_BACKPRESSURE_BYTES = 1024 * 1024;
@@ -39,6 +40,8 @@ interface PushOp {
   kind: "push";
   sync: SyncHandle;
   writer: WritableStreamDefaultWriter<Uint8Array>;
+  /** bytes the browser announced; the upload fails unless exactly this many arrive */
+  size: number;
   /** bytes accepted from the browser, written or still queued */
   received: number;
   /** bytes handed to the sync socket (resolved writes), reported as `progress` */
@@ -49,6 +52,8 @@ interface PushOp {
 interface PullOp {
   kind: "pull";
   sync: SyncHandle;
+  /** whether any of the file reached the browser; until then the pull can be started over */
+  sent: boolean;
   cancel(): void;
 }
 /** Reserved synchronously when the request arrives; replaced once the sync socket is ready. */
@@ -58,9 +63,22 @@ interface PendingOp {
 }
 type FileOp = PushOp | PullOp | PendingOp;
 
+/**
+ * A `sync:` socket answers one request at a time, so with a single one a folder listing would
+ * wait until a large upload or download ahead of it had finished. Transfers therefore queue on
+ * a socket of their own and browsing keeps the other.
+ */
+type Lane = "browse" | "transfer";
+const LANE: Record<Exclude<FilesRequest["op"], "cancel">, Lane> = {
+  list: "browse",
+  stat: "browse",
+  pull: "transfer",
+  push: "transfer",
+};
+
 interface FilesState {
   serial: string;
-  sync?: SyncHandle;
+  sync: Record<Lane, SyncHandle | undefined>;
   ops: Map<number, FileOp>;
   drain: DrainWaiter;
   closed: boolean;
@@ -78,16 +96,17 @@ export function toFileEntry(name: string, stat: AdbSyncStat): FileEntry {
   };
 }
 
-function parseRequest(text: string): FilesRequest | FilesPushEnd | undefined {
+/** The request, or the id to answer a refused one under (-1 when even the id is unusable). */
+function parseRequest(text: string): FilesRequest | FilesPushEnd | { refusedId: number } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return undefined;
+    return { refusedId: -1 };
   }
-  if (typeof parsed !== "object" || parsed === null) return undefined;
+  if (typeof parsed !== "object" || parsed === null) return { refusedId: -1 };
   const { id, op, path, size } = parsed as Record<string, unknown>;
-  if (typeof id !== "number" || !Number.isInteger(id) || id < 0 || id > 0xffff_ffff) return undefined;
+  if (typeof id !== "number" || !Number.isInteger(id) || id < 0 || id > 0xffff_ffff) return { refusedId: -1 };
   switch (op) {
     case "cancel":
     case "push-end":
@@ -95,11 +114,13 @@ function parseRequest(text: string): FilesRequest | FilesPushEnd | undefined {
     case "list":
     case "stat":
     case "pull":
-      return isDevicePath(path) ? { id, op, path } : undefined;
+      return isDevicePath(path) ? { id, op, path } : { refusedId: id };
     case "push":
-      return isDevicePath(path) && typeof size === "number" && size >= 0 ? { id, op, path, size } : undefined;
+      return isDevicePath(path) && typeof size === "number" && Number.isSafeInteger(size) && size >= 0
+        ? { id, op, path, size }
+        : { refusedId: id };
     default:
-      return undefined;
+      return { refusedId: id };
   }
 }
 
@@ -114,16 +135,18 @@ function prefixed(id: number, chunk: Uint8Array): Uint8Array {
   return frame;
 }
 
-function syncFor(state: FilesState, service: AdbService): SyncHandle {
-  if (!state.sync) {
-    const opening = service.getAdb(state.serial).then((adb) => adb.sync());
-    state.sync = opening;
-    opening.catch(() => {
-      if (state.sync === opening) state.sync = undefined;
-    });
-  }
-  return state.sync;
+function syncFor(state: FilesState, service: AdbService, lane: Lane): SyncHandle {
+  const open = state.sync[lane];
+  if (open) return open;
+  const opening = service.getAdb(state.serial).then((adb) => adb.sync());
+  state.sync[lane] = opening;
+  opening.catch(() => {
+    if (state.sync[lane] === opening) state.sync[lane] = undefined;
+  });
+  return opening;
 }
+
+const LANES: readonly Lane[] = ["browse", "transfer"];
 
 /**
  * adbd ends the `sync:` session after any FAIL, and a cancelled transfer leaves Tango's socket
@@ -132,7 +155,7 @@ function syncFor(state: FilesState, service: AdbService): SyncHandle {
  * will never be released, so each is failed here instead of hanging.
  */
 function resetSync(ws: AppSocket, state: FilesState, used: SyncHandle, causeId: number): void {
-  if (state.sync === used) state.sync = undefined;
+  for (const lane of LANES) if (state.sync[lane] === used) state.sync[lane] = undefined;
   void used.then((sync) => sync.dispose()).catch(() => undefined);
   for (const [id, op] of [...state.ops]) {
     if (id === causeId || op.sync !== used) continue;
@@ -161,11 +184,23 @@ async function linkTargetIsDir(sync: AdbSync, path: string): Promise<boolean> {
   }
 }
 
+/**
+ * adb's LIST answers a path it cannot open with no entries and no error, exactly like an empty
+ * directory (measured: /sdcard directories do not even list "." and ".."). So an empty result is
+ * checked: a missing path and a file are errors instead of an empty folder. A directory the shell
+ * user may not read still lists as empty; the protocol offers nothing to tell that apart.
+ */
 async function listEntries(sync: AdbSync, path: string): Promise<FileEntry[]> {
   const entries: FileEntry[] = [];
+  let answered = false;
   for await (const entry of sync.opendir(path)) {
+    answered = true;
     if (entry.name === "." || entry.name === "..") continue;
     entries.push(toFileEntry(entry.name, entry));
+  }
+  if (!answered) {
+    const type = (await sync.lstat(path)).mode & S_IFMT; // throws for a missing path
+    if (type !== S_IFDIR && type !== S_IFLNK) throw new Error("not a directory");
   }
   // The sync socket handles one request at a time, so links are resolved after the listing.
   const base = path.endsWith("/") ? path : `${path}/`;
@@ -190,14 +225,16 @@ async function handlePull(
 ): Promise<void> {
   const reader = sync.read(path).getReader();
   let cancelled = false;
-  state.ops.set(id, {
+  const op: PullOp = {
     kind: "pull",
     sync: used,
+    sent: false,
     cancel() {
       cancelled = true;
       void reader.cancel().catch(() => undefined);
     },
-  });
+  };
+  state.ops.set(id, op);
   // No cleanup here on failure: `dispatch` reports the error and resets the socket, and it
   // recognises the op as still ours only while it is registered.
   for (;;) {
@@ -206,6 +243,7 @@ async function handlePull(
     for (let offset = 0; offset < value.byteLength; offset += FILES_CHUNK_SIZE) {
       await state.drain.waitBelow(ws, PULL_BACKPRESSURE_BYTES);
       if (cancelled || state.closed) return;
+      op.sent = true;
       ws.send(prefixed(id, value.subarray(offset, Math.min(offset + FILES_CHUNK_SIZE, value.byteLength))));
     }
   }
@@ -221,11 +259,21 @@ function handlePush(
   sync: AdbSync,
   id: number,
   path: string,
+  size: number,
   log: Logger,
 ): void {
   const pipe = new TangoTransformStream<Uint8Array, Uint8Array>();
   const writer = pipe.writable.getWriter() as WritableStreamDefaultWriter<Uint8Array>;
-  const op: PushOp = { kind: "push", sync: used, writer, received: 0, written: 0, lastProgress: 0, cancelled: false };
+  const op: PushOp = {
+    kind: "push",
+    sync: used,
+    writer,
+    size,
+    received: 0,
+    written: 0,
+    lastProgress: 0,
+    cancelled: false,
+  };
   void sync
     .write({ filename: path, file: pipe.readable, permission: 0o644, mtime: Math.floor(Date.now() / 1000) })
     .then(() => {
@@ -236,8 +284,8 @@ function handlePush(
     .catch((error: unknown) => {
       void writer.abort(error).catch(() => undefined);
       if (op.cancelled) return;
-      log.warn(`${state.serial}: push to ${path} failed: ${describe(error)}`);
-      send(ws, { id, type: "error", message: describe(error) });
+      log.warn(`${state.serial}: push to ${path} failed: ${describeForUser(error)}`);
+      send(ws, { id, type: "error", message: describeForUser(error) });
       resetSync(ws, state, used, id);
     })
     .finally(() => {
@@ -254,6 +302,11 @@ function handlePush(
  */
 function pushChunk(ws: AppSocket, state: FilesState, op: PushOp, id: number, chunk: Uint8Array): void {
   op.received += chunk.byteLength;
+  if (op.received > op.size) {
+    send(ws, { id, type: "error", message: `upload is larger than the ${op.size} bytes it announced` });
+    cancelOp(ws, state, id, op, "size exceeded");
+    return;
+  }
   if (op.received - op.written > 2 * FILES_PUSH_WINDOW) {
     send(ws, { id, type: "error", message: "upload ignored flow control (too many unacknowledged bytes)" });
     cancelOp(ws, state, id, op, "flow control violated");
@@ -284,6 +337,7 @@ async function dispatch(
   service: AdbService,
   request: FilesRequest | FilesPushEnd,
   log: Logger,
+  secondAttempt = false,
 ): Promise<void> {
   const { id } = request;
   const existing = state.ops.get(id);
@@ -293,6 +347,12 @@ async function dispatch(
   }
   if (request.op === "push-end") {
     if (existing?.kind !== "push") return;
+    // a short upload must not pass for a complete file (the source changed or was cut off)
+    if (existing.received !== existing.size) {
+      send(ws, { id, type: "error", message: `upload ended after ${existing.received} of ${existing.size} bytes` });
+      cancelOp(ws, state, id, existing, "size mismatch");
+      return;
+    }
     await existing.writer.close().catch(() => undefined);
     return;
   }
@@ -300,7 +360,9 @@ async function dispatch(
     send(ws, { id, type: "error", message: "request id already in flight" });
     return;
   }
-  const used = syncFor(state, service);
+  const lane = LANE[request.op];
+  const reused = state.sync[lane] !== undefined;
+  const used = syncFor(state, service, lane);
   const pending: PendingOp = { kind: "pending", sync: used };
   state.ops.set(id, pending);
   try {
@@ -326,15 +388,33 @@ async function dispatch(
         await handlePull(ws, state, used, sync, id, request.path);
         break;
       case "push":
-        handlePush(ws, state, used, sync, id, request.path, log);
+        // An upload cannot be done over once the browser is sending, so a socket kept from an
+        // earlier transfer is tried first: if it died in the meantime, the catch below opens
+        // a new one while nothing has been sent yet.
+        if (reused) {
+          await sync.lstat("/");
+          if (state.ops.get(id) !== pending) return;
+        }
+        handlePush(ws, state, used, sync, id, request.path, request.size, log);
         break;
     }
   } catch (error) {
     // an op no longer registered under this socket was already answered by a cancel or a reset
-    if (state.ops.get(id)?.sync !== used) return;
+    const op = state.ops.get(id);
+    if (op?.sync !== used) return;
     state.ops.delete(id);
     if (state.closed) return;
-    send(ws, { id, type: "error", message: describe(error) });
+    // The `sync:` socket is kept between requests, so one opened before the device dropped off
+    // and came back is dead without anybody knowing. Nothing of a listing, a stat or a download
+    // that has not sent a byte has reached the browser yet: do it over on a fresh socket rather
+    // than make the user click twice.
+    const untouched = op.kind === "pending" || (op.kind === "pull" && !op.sent);
+    if (!secondAttempt && untouched && isConnectionLost(error)) {
+      resetSync(ws, state, used, id);
+      await dispatch(ws, state, service, request, log, true);
+      return;
+    }
+    send(ws, { id, type: "error", message: describeForUser(error) });
     resetSync(ws, state, used, id);
   }
 }
@@ -344,9 +424,10 @@ function closeState(ws: AppSocket, state: FilesState): void {
   state.closed = true;
   for (const [id, op] of [...state.ops]) cancelOp(ws, state, id, op, "socket closed");
   state.ops.clear();
-  const sync = state.sync;
-  state.sync = undefined;
-  void sync?.then((value) => value.dispose()).catch(() => undefined);
+  for (const lane of LANES) {
+    void state.sync[lane]?.then((sync) => sync.dispose()).catch(() => undefined);
+    state.sync[lane] = undefined;
+  }
 }
 
 export function registerFiles(router: AppRouter, service: AdbService, services: AppServices): void {
@@ -358,7 +439,13 @@ export function registerFiles(router: AppRouter, service: AdbService, services: 
     (ctx: RequestContext): FilesState => {
       const serial = ctx.url.searchParams.get("serial");
       if (!isSerial(serial)) throw new HttpError(400, "invalid serial");
-      return { serial, ops: new Map(), drain: new DrainWaiter(), closed: false };
+      return {
+        serial,
+        sync: { browse: undefined, transfer: undefined },
+        ops: new Map(),
+        drain: new DrainWaiter(),
+        closed: false,
+      };
     },
     {
       open(ws: AppSocket) {
@@ -369,8 +456,8 @@ export function registerFiles(router: AppRouter, service: AdbService, services: 
         if (state.closed) return;
         if (typeof data === "string") {
           const request = parseRequest(data);
-          if (!request) {
-            send(ws, { id: -1, type: "error", message: "malformed request" });
+          if ("refusedId" in request) {
+            send(ws, { id: request.refusedId, type: "error", message: "malformed request" });
             return;
           }
           void dispatch(ws, state, service, request, log);

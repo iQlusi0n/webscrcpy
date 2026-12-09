@@ -50,7 +50,10 @@ async function main(): Promise<void> {
   registerConfigRoutes(router, { config, auth, version: pkg.version, adbStatus: () => adbStatus });
   registerAuthRoutes(router, auth);
   registerSettingsRoutes(router, stores);
-  registerLabelRoutes(router, stores);
+  const labelListeners: Array<(serial: string) => void> = [];
+  registerLabelRoutes(router, stores, (serial) => {
+    for (const listener of labelListeners) listener(serial);
+  });
 
   const shutdownHooks: Array<() => void | Promise<void>> = [];
   const services: AppServices = {
@@ -58,6 +61,9 @@ async function main(): Promise<void> {
     config,
     log,
     labels: () => stores.labels.all(),
+    onLabelChange: (listener) => {
+      labelListeners.push(listener);
+    },
     scrcpyServerPath: async () => {
       if (config.scrcpyServerPath) {
         if (!(await Bun.file(config.scrcpyServerPath).exists()))

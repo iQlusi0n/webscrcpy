@@ -16,6 +16,7 @@ export const SCREEN_STATE_COMMAND =
   "dumpsys power 2>/dev/null | grep -m1 mWakefulness; dumpsys window 2>/dev/null | grep -m1 -i isKeyguardShowing";
 const MAX_DELETE_PATHS = 1000;
 const SLEEP_WAKE_SETTLE_MS = 500;
+const CONNECT_TIMEOUT_MS = 12_000;
 const KEYEVENT: Record<SleepWakeRequest["action"], string> = { sleep: "223", wake: "224" };
 
 /** Defaults to awake/unlocked when a field is missing: absence must not read as a locked screen. */
@@ -33,27 +34,63 @@ export function isSleepWakeAction(value: unknown): value is SleepWakeRequest["ac
   return typeof value === "string" && Object.hasOwn(KEYEVENT, value);
 }
 
+/**
+ * adb's answer to `connect` when the device is reachable. It names the address with the port it
+ * filled in ("connected to host:5555" for "host") and answers a repeat with "already connected":
+ * the client library treats both as errors, but for the user the device is connected.
+ */
+export function isConnectedReply(message: string): boolean {
+  return /^(already )?connected to /.test(message);
+}
+
 export function registerRoutes(router: AppRouter, service: AdbService, services: AppServices): void {
   const log = services.log("devices");
 
-  const wireless =
-    (action: "connect" | "disconnect") =>
-    async (ctx: RequestContext): Promise<Response> => {
-      const { address } = (await ctx.json<Partial<ConnectRequest> | undefined>()) ?? {};
-      if (!isConnectAddress(address)) throw new HttpError(400, "invalid address");
-      try {
-        if (action === "connect") await service.client.wireless.connect(address);
-        else await service.client.wireless.disconnect(address);
-        const body: OkResponse = { ok: true };
-        return Response.json(body);
-      } catch (error) {
-        log.warn(`${action} ${address} failed: ${describe(error)}`);
-        const body: OkResponse = { ok: false, message: describe(error) };
-        return Response.json(body);
-      }
-    };
-  router.route("POST", "/api/devices/connect", "auth", wireless("connect"));
-  router.route("POST", "/api/devices/disconnect", "auth", wireless("disconnect"));
+  /**
+   * `adb connect`, bounded: adb itself waits for the TCP connect to time out (over two minutes
+   * for an address that drops packets). A failed attempt can leave an "offline" entry in adb's
+   * device list, so the address is disconnected again.
+   */
+  const connect = async (address: string): Promise<OkResponse> => {
+    const attempt = service.client.wireless.connect(address).then(
+      () => undefined,
+      (error: unknown) => describe(error),
+    );
+    const timer = Promise.withResolvers<string>();
+    const timeout = setTimeout(
+      () => timer.resolve(`no answer from ${address} after ${CONNECT_TIMEOUT_MS / 1000} s`),
+      CONNECT_TIMEOUT_MS,
+    );
+    const failure = await Promise.race([attempt, timer.promise]);
+    clearTimeout(timeout);
+    if (failure === undefined || isConnectedReply(failure)) return { ok: true };
+    log.warn(`connect ${address} failed: ${failure}`);
+    // once adb itself has given up (a timed-out attempt may still succeed later: then keep it)
+    void attempt
+      .then((late) =>
+        late === undefined || isConnectedReply(late) ? undefined : service.client.wireless.disconnect(address),
+      )
+      .catch(() => undefined);
+    return { ok: false, message: failure };
+  };
+
+  router.route("POST", "/api/devices/connect", "auth", async (ctx: RequestContext): Promise<Response> => {
+    const { address } = (await ctx.json<Partial<ConnectRequest> | undefined>()) ?? {};
+    if (!isConnectAddress(address)) throw new HttpError(400, "invalid address");
+    return Response.json(await connect(address));
+  });
+  router.route("POST", "/api/devices/disconnect", "auth", async (ctx: RequestContext): Promise<Response> => {
+    const { address } = (await ctx.json<Partial<ConnectRequest> | undefined>()) ?? {};
+    if (!isConnectAddress(address)) throw new HttpError(400, "invalid address");
+    let body: OkResponse = { ok: true };
+    try {
+      await service.client.wireless.disconnect(address);
+    } catch (error) {
+      log.warn(`disconnect ${address} failed: ${describe(error)}`);
+      body = { ok: false, message: describe(error) };
+    }
+    return Response.json(body);
+  });
 
   const readScreenState = async (serial: string): Promise<ScreenStateResponse> =>
     parseScreenStateOutput(await service.shellText(serial, SCREEN_STATE_COMMAND));

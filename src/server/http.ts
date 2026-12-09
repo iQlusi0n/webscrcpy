@@ -180,6 +180,12 @@ export class Router implements AppRouter {
   }
 
   readonly fetch = async (req: Request, server: Server<WsData>): Promise<Response | undefined> => {
+    // an HTTP/1.0 request without Host has no absolute URL; without this Bun answers a bare 500
+    if (!URL.canParse(req.url)) {
+      const res = jsonResponse({ error: "bad request" }, 400);
+      this.deps.security.applyHeaders(res.headers);
+      return res;
+    }
     const url = new URL(req.url);
     const method = req.method.toUpperCase();
     const peer = server.requestIP(req);
