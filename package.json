@@ -9,7 +9,7 @@
   "scripts": {
     "build:web": "bun run scripts/build-web.ts",
     "build:web:watch": "bun run scripts/build-web.ts --watch",
-    "build": "bun run build:web && bun build --compile --minify --asset-naming=\"[name].[ext]\" src/server/index.ts --outfile dist/webscrcpy",
+    "build": "bun run build:web && bun run scripts/build-binary.ts",
     "dev": "bun run build:web && bun run --watch src/server/index.ts",
     "start": "bun run build:web && bun run src/server/index.ts",
     "typecheck": "tsc --noEmit",

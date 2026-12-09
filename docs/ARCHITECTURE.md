@@ -140,5 +140,15 @@ Run `bun run smoke --url http://127.0.0.1:8000` against a running server with a 
 
 - **New device feature**: add the message/route shape to `src/common/*` first, then server under `src/server/adb/`, then UI. Validate inputs in `validate.ts`.
 - **New scrcpy option**: `options.ts` (emit only when non-default), `StreamQuery` in `protocol.ts`, `DeviceStreamSettings` in `api.ts`, `query.ts` mapping, ConfigureModal field.
-- **New scrcpy version**: bump `SCRCPY_VERSION`, replace `assets/scrcpy-server` and verify against the release's `SHA256SUMS.txt`, re-derive `SCRCPY_PROTOCOL.md` from upstream `control_msg.{h,c}` / `device_msg.{h,c}` / `Streamer.java`, re-run `tests/stream/control.test.ts` against the new `test_control_msg_serialize.c` vectors.
+- **New scrcpy version**: bump `SCRCPY_VERSION`, replace `assets/scrcpy-server` and verify against the release's `SHA256SUMS.txt`, refresh `assets/scrcpy-server.LICENSE` and regenerate `THIRD_PARTY_LICENSES`, re-derive `SCRCPY_PROTOCOL.md` from upstream `control_msg.{h,c}` / `device_msg.{h,c}` / `Streamer.java`, re-run `tests/stream/control.test.ts` against the new `test_control_msg_serialize.c` vectors.
 - **Deferred features and their triggers** are listed at the end of `V1_SCOPE.md`.
+
+## 8. Releasing
+
+1. Set `version` in `package.json` (the page and `/api/config` report it) and write `docs/releases/vX.Y.Z.md`: first line `# title`, the rest is the release body. Without that file the release gets GitHub's generated notes.
+2. Rehearse: run the `Release` workflow by hand (`gh workflow run release.yml`). It does everything below except publish.
+3. `git tag -a vX.Y.Z -m … && git push origin vX.Y.Z`.
+
+`.github/workflows/release.yml` then runs the whole CI on the tagged commit, builds `webscrcpy-linux-x64` and `webscrcpy-linux-arm64` each on a runner of its own architecture and starts them, builds the image for both architectures and waits for the container to report healthy, and only then pushes `ghcr.io/iqlusi0n/webscrcpy` (`X.Y.Z`, `X.Y`, `latest`) and creates the GitHub release with the binaries, `SHA256SUMS`, `LICENSE` and `THIRD_PARTY_LICENSES`. A tag that does not match `package.json` fails before anything is built.
+
+`THIRD_PARTY_LICENSES` is generated (`bun run scripts/third-party-licenses.ts`) from the installed runtime dependencies and `assets/scrcpy-server.LICENSE`; a test fails while it is stale, so a dependency cannot be added or bumped without it. All compile flags live in `scripts/build-binary.ts`, which `bun run build`, the Dockerfile and the release workflow share.

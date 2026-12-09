@@ -1,0 +1,176 @@
+name: Release
+
+# Push a tag vX.Y.Z (equal to the version in package.json) to publish: the full CI on that commit,
+# then binaries for linux x64 and arm64, a two-architecture image on ghcr.io, and a GitHub release.
+# Notes come from docs/releases/<tag>.md when it exists (first line "# title", the rest the body).
+#
+# Run it by hand (workflow_dispatch) for a rehearsal: everything is built and started the same
+# way, and nothing is pushed or released.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  binaries:
+    name: Binary (${{ matrix.name }})
+    needs: ci
+    # each one is built and started on its own architecture, so what is published has run
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: linux-x64
+            runner: ubuntu-latest
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches package.json
+        if: github.ref_type == 'tag'
+        run: |
+          version="v$(jq -r .version package.json)"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json ($version)" >&2
+            exit 1
+          fi
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - name: The binary starts and serves what is embedded in it
+        run: |
+          data="$(mktemp -d)"
+          PORT=8000 DATA_ROOT="$data" ./dist/webscrcpy >"$data/server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true; cat "$data/server.log"' EXIT
+          for _ in $(seq 1 100); do
+            curl -fsS -o /dev/null http://127.0.0.1:8000/api/config && break
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:8000/api/config | jq -e --arg v "$(jq -r .version package.json)" '.version == $v'
+          for path in / /index.js /index.css /audio-worklet.js /favicon.svg; do
+            curl -fsS -o /dev/null "http://127.0.0.1:8000$path"
+          done
+          ./dist/webscrcpy --healthcheck
+      - run: mv dist/webscrcpy "webscrcpy-${{ matrix.name }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.name }}
+          path: webscrcpy-${{ matrix.name }}
+          if-no-files-found: error
+
+  image:
+    name: Container image
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - name: Build for this runner
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: webscrcpy:candidate
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: The container becomes healthy
+        run: |
+          docker run -d --name candidate -p 127.0.0.1:8000:8000 webscrcpy:candidate
+          trap 'docker logs candidate; docker rm -f candidate >/dev/null' EXIT
+          for _ in $(seq 1 90); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' candidate)" = healthy ] && break
+            sleep 1
+          done
+          [ "$(docker inspect -f '{{.State.Health.Status}}' candidate)" = healthy ]
+          curl -fsS http://127.0.0.1:8000/api/config \
+            | jq -e --arg v "$(jq -r .version package.json)" '.version == $v and .docker == true'
+          docker exec candidate test -s /usr/share/doc/webscrcpy/THIRD_PARTY_LICENSES
+      - name: Build both architectures
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  publish:
+    name: Publish
+    # nothing leaves the building until the CI, both binaries and the image have all passed
+    if: github.ref_type == 'tag'
+    needs: [binaries, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release
+      - name: Checksums and licences
+        run: |
+          cp LICENSE THIRD_PARTY_LICENSES release/
+          cd release
+          chmod +x webscrcpy-linux-*
+          sha256sum webscrcpy-linux-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - name: Push the image (the layers come from the image job's cache)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="docs/releases/$GITHUB_REF_NAME.md"
+          if [ -f "$notes" ]; then
+            title="$(sed -n '1s/^# //p' "$notes")"
+            tail -n +2 "$notes" > "$RUNNER_TEMP/notes.md"
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "${title:-$GITHUB_REF_NAME}" \
+              --notes-file "$RUNNER_TEMP/notes.md" release/*
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes release/*
+          fi

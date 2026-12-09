@@ -4,12 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  # the release workflow runs all of this on the tagged commit before it publishes anything
+  workflow_call:
 
 permissions:
   contents: read
 
+# github.workflow is the calling workflow's name when this one is called, so a release does not
+# cancel, or get cancelled by, a push to main
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

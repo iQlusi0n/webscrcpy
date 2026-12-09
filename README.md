@@ -15,8 +15,10 @@ Inspired by [ws-scrcpy-web](https://github.com/bilbospocketses/ws-scrcpy-web) (b
 ## Run
 
 ```sh
-# from a release binary
-./webscrcpy                      # http://localhost:8000
+# from a release binary (linux-x64 or linux-arm64): https://github.com/iQlusi0n/webscrcpy/releases
+curl -fLO https://github.com/iQlusi0n/webscrcpy/releases/latest/download/webscrcpy-linux-x64
+chmod +x webscrcpy-linux-x64
+./webscrcpy-linux-x64            # http://localhost:8000
 
 # from source
 bun install
@@ -77,7 +79,9 @@ location / {
 ## Docker
 
 ```sh
-docker compose up -d
+docker compose up -d             # builds the image from this checkout
+# or the published image (linux/amd64 and linux/arm64):
+docker run -d -p 127.0.0.1:8000:8000 -v wsdata:/data --device /dev/bus/usb ghcr.io/iqlusi0n/webscrcpy
 ```
 
 USB-first, so the container needs a path to the phone. `docker-compose.yml` shows both: the host runs the adb daemon (`adb -a nodaemon server`) and the container uses `ADB_SERVER=host.docker.internal:5037` (preferred — udev rules stay on the host), or pass `/dev/bus/usb` through and let the in-image `adb` own the device. Everything mutable is on the `/data` volume.
@@ -90,4 +94,4 @@ Not in v1: network scanning, QR pairing, in-app HTTPS, in-app updates, Windows.
 
 ## License
 
-MIT. `assets/scrcpy-server` is scrcpy-server v5.0 by Genymobile, Apache-2.0, verified against the release's signed `SHA256SUMS.txt`.
+MIT. `assets/scrcpy-server` is scrcpy-server v5.0 by Genymobile, Apache-2.0, verified against the release's signed `SHA256SUMS.txt`. `THIRD_PARTY_LICENSES` has the licence of everything a release redistributes; it ships with every release and inside the image.
