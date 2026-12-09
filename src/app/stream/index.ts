@@ -15,6 +15,7 @@ import { DropPush } from "./dropPush.ts";
 import { ClipboardSync } from "./input/clipboard.ts";
 import { DpadInput } from "./input/dpad.ts";
 import { KeyboardInput } from "./input/keyboard.ts";
+import { isTextEntry, TextOutbox } from "./input/text.ts";
 import { TouchInput } from "./input/touch.ts";
 import { UhidInput } from "./input/uhid.ts";
 import { buildStreamQuery, looksLikeNoPicture } from "./query.ts";
@@ -105,6 +106,7 @@ class StreamSession implements StreamHandle {
   private readonly touch: TouchInput;
   private readonly dpad: DpadInput;
   private readonly keyboard: KeyboardInput;
+  private readonly textOutbox: TextOutbox;
   private readonly uhid: UhidInput;
   private readonly clipboard: ClipboardSync;
   private readonly dropPush: DropPush;
@@ -195,7 +197,8 @@ class StreamSession implements StreamHandle {
     const send = (bytes: Uint8Array): void => this.send(bytes);
     this.touch = new TouchInput({ send, canvas: this.canvas, overlay: this.overlay, screen: this.video.screenInfo });
     this.dpad = new DpadInput(send, this.canvas);
-    this.keyboard = new KeyboardInput({ send, container: this.root, canvas: this.canvas });
+    this.textOutbox = new TextOutbox(send);
+    this.keyboard = new KeyboardInput({ outbox: this.textOutbox, container: this.root, canvas: this.canvas });
     this.uhid = new UhidInput(send, this.canvas, () => this.isConnected);
     this.clipboard = new ClipboardSync(send, this.videoArea);
     this.dropPush = new DropPush(this.serial, this.videoArea);
@@ -296,8 +299,11 @@ class StreamSession implements StreamHandle {
         },
         onAudio: (packet) => this.audio?.push(packet),
         onDeviceMessage: (message) => {
-          if (message.type === "clipboard") this.clipboard.onDeviceClipboard(message.text);
-          else if (message.type === "ack-clipboard") this.clipboard.onAck(message.sequence);
+          if (message.type === "clipboard") {
+            if (!this.textOutbox.isOwnPaste(message.text)) this.clipboard.onDeviceClipboard(message.text);
+          } else if (message.type === "ack-clipboard") {
+            if (!this.textOutbox.onAck(message.sequence)) this.clipboard.onAck(message.sequence);
+          }
         },
         onEnd: (end) => {
           if (this.demuxer !== demuxer) return;
@@ -337,6 +343,10 @@ class StreamSession implements StreamHandle {
     if (this.uhid.isEnabled) this.uhid.recreateDevices();
     clearInterval(this.tick);
     this.tick = window.setInterval(() => this.onTick(), 1000);
+    // Keys are forwarded only while focus is inside the stream view. A host dialog leaves focus on
+    // its Close button, where typing would go nowhere and Space or Enter would end the stream.
+    const focused = document.activeElement;
+    if (!this.root.contains(focused) && !isTextEntry(focused)) this.videoArea.focus({ preventScroll: true });
     this.opts.onConnect?.(meta);
   }
 
@@ -353,6 +363,7 @@ class StreamSession implements StreamHandle {
     this.touch.destroy();
     this.dpad.destroy();
     this.keyboard.destroy();
+    this.textOutbox.reset();
     this.uhid.destroy();
     this.clipboard.destroy();
     this.dropPush.destroy();

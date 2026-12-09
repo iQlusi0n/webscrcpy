@@ -469,6 +469,9 @@ interface StepResult {
 
 const results: StepResult[] = [];
 
+/** Thrown by a step that must not run on this device; reported as skipped, not as passed or failed. */
+class SkipStep extends Error {}
+
 async function step(name: string, skip: Record<string, true>, run: () => Promise<string>): Promise<void> {
   if (skip[name]) {
     console.log(`- ${name.padEnd(11)} skipped`);
@@ -480,6 +483,10 @@ async function step(name: string, skip: Record<string, true>, run: () => Promise
   try {
     detail = await run();
   } catch (error) {
+    if (error instanceof SkipStep) {
+      console.log(`- ${name.padEnd(11)} skipped: ${error.message}`);
+      return;
+    }
     ok = false;
     detail = error instanceof Error ? error.message : String(error);
   }
@@ -579,6 +586,9 @@ async function main(): Promise<void> {
   await step("control", args.skip, async () => {
     const s = need(stream, "stream");
     const shell = need(admin, "shell");
+    // every step from here drives the UI; on a lock screen they would fail one by one with odd errors
+    if ((await shell.run("dumpsys window | grep -m1 -i isKeyguardShowing")).includes("=true"))
+      throw new Error("the device is on its lock screen: unlock it and run again");
     s.control(startApp(SETTINGS_PACKAGE));
     await waitForFocus(shell, "START_APP did not open Settings", (focus) => focus.includes(SETTINGS_PACKAGE));
     const text = `webscrcpy-smoke-${randomBytes(3).toString("hex")}`;
@@ -830,6 +840,13 @@ async function main(): Promise<void> {
 
   await step("power", args.skip, async () => {
     const serial = need(device, "device").serial;
+    // Sleeping a device that has a PIN, pattern or password locks it, and nothing here can unlock
+    // it again: the rest of a test session would be stuck on the lock screen.
+    const credential = /CredentialType:\s*(\w+)/.exec(
+      await need(admin, "shell").run("dumpsys lock_settings | grep -m1 CredentialType"),
+    )?.[1];
+    if (credential !== undefined && credential !== "NONE")
+      throw new SkipStep(`sleeping would lock the device (screen lock: ${credential}); set the lock to None to run it`);
     const state = await client.request<ScreenStateResponse>(
       "GET",
       `/api/devices/screen-state?serial=${encodeURIComponent(serial)}`,

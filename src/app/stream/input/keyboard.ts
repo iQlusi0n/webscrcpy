@@ -6,16 +6,17 @@
 import { KeyAction } from "@common/scrcpy.ts";
 import { injectKeycode } from "../control.ts";
 import { CODE_TO_KEYCODE, metaStateOf } from "./keycodes.ts";
-import { isTextEntry, type SendControl, textForKey, typeText } from "./text.ts";
+import { isTextEntry, type TextOutbox, textForKey } from "./text.ts";
 
 export interface KeyboardInputOptions {
-  send: SendControl;
+  /** everything the keyboard sends goes through it, so keys stay in order behind pending text */
+  outbox: TextOutbox;
   container: HTMLElement;
   canvas: HTMLElement;
 }
 
 export class KeyboardInput {
-  private readonly send: SendControl;
+  private readonly outbox: TextOutbox;
   private readonly container: HTMLElement;
   private readonly canvas: HTMLElement;
   private pointerOver = false;
@@ -38,7 +39,7 @@ export class KeyboardInput {
   private readonly onBlur = (): void => this.releaseHeld();
 
   constructor(opts: KeyboardInputOptions) {
-    this.send = opts.send;
+    this.outbox = opts.outbox;
     this.container = opts.container;
     this.canvas = opts.canvas;
     this.canvas.addEventListener("pointerenter", this.onEnter);
@@ -78,7 +79,7 @@ export class KeyboardInput {
    * Text-path codes are forgotten too, or the keyup of a later keycode press would be swallowed.
    */
   private releaseHeld(): void {
-    for (const keycode of this.held.values()) this.send(injectKeycode(KeyAction.UP, keycode, 0, 0));
+    for (const keycode of this.held.values()) this.outbox.send(injectKeycode(KeyAction.UP, keycode, 0, 0));
     this.held.clear();
     this.repeats.clear();
     this.textCodes.clear();
@@ -96,7 +97,7 @@ export class KeyboardInput {
     if (down) {
       const text = textForKey(e);
       if (text !== null) {
-        typeText(this.send, text);
+        this.outbox.type(text);
         this.textCodes.add(e.code);
         e.preventDefault();
         return;
@@ -116,7 +117,7 @@ export class KeyboardInput {
       this.repeats.delete(e.code);
       this.held.delete(e.code);
     }
-    this.send(injectKeycode(down ? KeyAction.DOWN : KeyAction.UP, keycode, repeat, metaStateOf(e)));
+    this.outbox.send(injectKeycode(down ? KeyAction.DOWN : KeyAction.UP, keycode, repeat, metaStateOf(e)));
     e.preventDefault();
   }
 }

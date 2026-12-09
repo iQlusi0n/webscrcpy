@@ -236,6 +236,7 @@ An unknown type is **unrecoverable** (`return -1`): length cannot be known, so t
 
 - With `clipboard_autosync=true`, every device clipboard change produces a `CLIPBOARD` message. `GET_CLIPBOARD` with `copyKey=copy|cut` injects `KEYCODE_COPY`/`KEYCODE_CUT` (API 24+) into the focused app, and the *result* arrives via autosync, not as a direct reply. With `copyKey=none` the server replies with the current clipboard directly.
 - `SET_CLIPBOARD` with a non-zero `sequence` is acknowledged by `ACK_CLIPBOARD` carrying the same sequence once the device clipboard is set; `paste=1` additionally injects `KEYCODE_PASTE` (API 24+). Sequence 0 = no ack wanted.
+- The paste key is injected asynchronously and the focused app reads the clipboard later still, so the ack does **not** mean the text was inserted. Measured on a Pixel 8a (Android 17): a second `SET_CLIPBOARD paste=1` sent right after the first one's ack replaced its text in every run of six (the second text was inserted twice); 60 ms after the ack never did. A device's own `SET_CLIPBOARD` can also come back as a `CLIPBOARD` message.
 
 ---
 

@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { ControlMsg, INJECT_TEXT_MAX_LENGTH } from "@common/scrcpy.ts";
+import { ControlMsg, INJECT_TEXT_MAX_LENGTH, KeyAction } from "@common/scrcpy.ts";
+import { injectKeycode } from "../../src/app/stream/control.ts";
 import { DROP_TARGET_DIR, dropTargetPath } from "../../src/app/stream/dropPush.ts";
 import { dpadKeyForWheel } from "../../src/app/stream/input/dpad.ts";
-import { AndroidKey } from "../../src/app/stream/input/keycodes.ts";
+import { AndroidKey, CODE_TO_KEYCODE } from "../../src/app/stream/input/keycodes.ts";
 import { mirrorPoint } from "../../src/app/stream/input/pointerState.ts";
-import { textForKey, typeText } from "../../src/app/stream/input/text.ts";
+import { TextOutbox, textForKey } from "../../src/app/stream/input/text.ts";
 import { mapToDevice, wheelToScroll } from "../../src/app/stream/input/touch.ts";
 import {
   CODE_TO_HID_USAGE,
@@ -90,28 +91,104 @@ describe("text vs keycode path", () => {
     expect(textForKey(ev("KeyE", "€", altGr))).toBe("€");
   });
 
-  test("typeText injects text scrcpy can synthesise and pastes anything else in ONE clipboard operation", () => {
-    const decoder = new TextDecoder();
-    // INJECT_TEXT: type, u32 length, text. SET_CLIPBOARD: type, u64 sequence, paste flag, u32 length, text.
-    const describeMessage = (m: Uint8Array): string =>
-      m[0] === ControlMsg.INJECT_TEXT
-        ? `text:${decoder.decode(m.subarray(5))}`
-        : `paste${m[9]}:${decoder.decode(m.subarray(14))}`;
-    const typed = (text: string): string[] => {
-      const sent: Uint8Array[] = [];
-      typeText((bytes) => sent.push(bytes), text);
-      return sent.map(describeMessage);
+  const decoder = new TextDecoder();
+  const ENTER = CODE_TO_KEYCODE.Enter ?? 0;
+  // INJECT_TEXT: type, u32 length, text. SET_CLIPBOARD: type, u64 sequence, paste flag, u32 length, text.
+  const describeMessage = (m: Uint8Array): string => {
+    if (m[0] === ControlMsg.INJECT_TEXT) return `text:${decoder.decode(m.subarray(5))}`;
+    if (m[0] === ControlMsg.SET_CLIPBOARD) return `paste${m[9]}:${decoder.decode(m.subarray(14))}`;
+    return `key:${m[1]}:${new DataView(m.buffer, m.byteOffset).getUint32(2)}`;
+  };
+  const sequenceOf = (m: Uint8Array | undefined): bigint =>
+    m ? new DataView(m.buffer, m.byteOffset).getBigUint64(1) : -1n;
+  /**
+   * An outbox on a manual clock: `sent` is what reached the wire, `timers` every delay the outbox
+   * asked for (run one by calling it), `settle(i)` acknowledges message `i` and lets it settle.
+   */
+  const outbox = (): {
+    box: TextOutbox;
+    sent: Uint8Array[];
+    timers: { run: () => void; ms: number }[];
+    wire: () => string[];
+    settle: (index: number) => boolean;
+  } => {
+    const sent: Uint8Array[] = [];
+    const timers: { run: () => void; ms: number }[] = [];
+    const box = new TextOutbox(
+      (bytes) => sent.push(bytes),
+      (run, ms) => {
+        timers.push({ run, ms });
+        return () => undefined;
+      },
+    );
+    const settle = (index: number): boolean => {
+      const taken = box.onAck(sequenceOf(sent[index]));
+      timers.at(-1)?.run();
+      return taken;
     };
-    expect(typed("aéñ")).toEqual(["text:aéñ"]);
-    // two pastes in a row race on the device (measured: "€日本" then "😀" arrived as "😀😀")
-    expect(typed("aé€日本ñ😀z")).toEqual(["paste1:aé€日本ñ😀z"]);
+    return { box, sent, timers, wire: () => sent.map(describeMessage), settle };
+  };
+
+  test("text scrcpy can synthesise is injected; anything else is pasted whole", () => {
+    const a = outbox();
+    a.box.type("aéñ");
+    expect(a.wire()).toEqual(["text:aéñ"]);
+    const b = outbox();
+    b.box.type("aé€日本ñ😀z");
+    expect(b.wire()).toEqual(["paste1:aé€日本ñ😀z"]);
   });
 
-  test("typeText keeps every INJECT_TEXT message within the 300-byte limit", () => {
-    const sent: Uint8Array[] = [];
-    typeText((bytes) => sent.push(bytes), "é".repeat(400));
+  test("injected text stays within the 300-byte limit per message", () => {
+    const { box, sent } = outbox();
+    box.type("é".repeat(400));
     expect(sent.every((m) => m[0] === ControlMsg.INJECT_TEXT && m.length - 5 <= INJECT_TEXT_MAX_LENGTH)).toBe(true);
     expect(sent.reduce((total, m) => total + (m.length - 5), 0)).toBe(800);
+  });
+
+  test("a second paste waits until the first is acknowledged and settled (sooner, the device inserts the second text twice)", () => {
+    const { box, sent, timers, wire, settle } = outbox();
+    box.type("п");
+    box.type("р");
+    box.type("и");
+    box.send(injectKeycode(KeyAction.DOWN, ENTER, 0, 0));
+    box.type("в");
+    expect(wire()).toEqual(["paste1:п"]);
+    // the ack alone is not enough: the app has not read the clipboard yet
+    expect(box.onAck(sequenceOf(sent[0]))).toBe(true);
+    expect(wire()).toEqual(["paste1:п"]);
+    timers.at(-1)?.run();
+    // what was typed meanwhile goes out joined, and Enter stays between the texts it was typed between
+    expect(wire()).toEqual(["paste1:п", "paste1:ри"]);
+    settle(1);
+    expect(wire()).toEqual(["paste1:п", "paste1:ри", `key:${KeyAction.DOWN}:${ENTER}`, "paste1:в"]);
+    settle(3);
+    box.send(injectKeycode(KeyAction.UP, ENTER, 0, 0));
+    expect(wire()).toHaveLength(5); // idle again: sent straight through
+  });
+
+  test("an ack for something else does not release the queue", () => {
+    const { box, timers, wire } = outbox();
+    box.type("€");
+    box.type("ß");
+    expect(box.onAck(1n)).toBe(false); // the toolbar's own clipboard push
+    expect(timers).toHaveLength(1); // only the ack timeout of "€": no settle delay was started
+    expect(wire()).toEqual(["paste1:€"]);
+  });
+
+  test("an overdue ack releases the queue, so a device that never acknowledges cannot stall typing", () => {
+    const { box, timers, wire } = outbox();
+    box.type("€");
+    box.type("ß");
+    timers[0]?.run(); // the ack timeout of "€"
+    expect(wire()).toEqual(["paste1:€", "paste1:ß"]);
+  });
+
+  test("the device's echo of a typed paste is recognised once; other clipboard text is not", () => {
+    const { box } = outbox();
+    box.type("€");
+    expect(box.isOwnPaste("copied on the phone")).toBe(false);
+    expect(box.isOwnPaste("€")).toBe(true);
+    expect(box.isOwnPaste("€")).toBe(false); // a later, genuine copy of the same text
   });
 });
 
