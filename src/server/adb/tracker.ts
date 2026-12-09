@@ -15,6 +15,7 @@ const SCREEN_POLL_MS = 5_000;
 const DETAIL_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000];
 const TRACK_RETRY_MS = 3_000;
 const SEPARATOR = "::";
+const ADB_LOST = "lost contact with the adb server; trying to bring it back";
 const SCREEN_POLL_COMMAND = "dumpsys power 2>/dev/null | grep -m1 mWakefulness";
 
 const DETAILS_COMMAND = [
@@ -94,6 +95,15 @@ export class DeviceTracker {
 
   snapshot(): DeviceDescriptor[] {
     return [...this.devices.values()];
+  }
+
+  has(serial: string): boolean {
+    return this.devices.has(serial);
+  }
+
+  /** Why adb cannot be used right now; undefined while it works. */
+  get adbFailure(): string | undefined {
+    return this.daemonOk ? undefined : ADB_LOST;
   }
 
   /** Send a known device to every listener again (its label, which is not kept here, changed). */
@@ -248,7 +258,7 @@ export class DeviceTracker {
     if (!this.daemonOk || this.stopped) return;
     this.daemonOk = false;
     this.log.error(`adb device tracking lost: ${error.message}`);
-    this.emit({ type: "adb", ok: false, message: "lost contact with the adb server; trying to bring it back" });
+    this.emit({ type: "adb", ok: false, message: ADB_LOST });
     for (const serial of [...this.devices.keys()]) {
       this.devices.delete(serial);
       this.service.drop(serial);
@@ -300,6 +310,9 @@ export function registerDevicesWs(router: AppRouter, tracker: DeviceTracker, ser
         );
       };
       send({ type: "devices", devices: tracker.snapshot().map(withLabel) });
+      // a page opened while adb is away must say so, not show an empty list
+      const failure = tracker.adbFailure;
+      if (failure !== undefined) send({ type: "adb", ok: false, message: failure });
       ws.data.state = tracker.subscribe(send);
     },
     message() {},

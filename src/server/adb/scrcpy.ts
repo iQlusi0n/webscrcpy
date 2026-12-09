@@ -167,8 +167,17 @@ class StreamSession {
       };
       void process.exited.then(onServerExit, onServerExit);
 
-      if (this.tunnel) await this.acceptReverse(this.tunnel, expected);
-      else await this.connectForward(adb, this.tunnelName, expected);
+      if (this.tunnel) {
+        await this.acceptReverse(this.tunnel, expected);
+        // Every socket is in, so the rule and the listener have done their work. Dropping them
+        // now, as scrcpy's own client does, leaves nothing on the device if this process is
+        // killed while the stream runs.
+        if (!this.released) {
+          this.reverseAdded = false;
+          this.tunnel.close();
+          void adb.reverse.remove(this.tunnelName).catch(() => undefined);
+        }
+      } else await this.connectForward(adb, this.tunnelName, expected);
       if (this.released) {
         // a socket that arrived after release() already emptied `this.sockets` must still be closed
         void this.teardownDevice();

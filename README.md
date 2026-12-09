@@ -50,7 +50,7 @@ One optional password, no user accounts. Two supported setups:
 - **Password on** — set `AUTH_PASSWORD` or create one in Settings → Access. Every page, API call and WebSocket then needs the session cookie (30-day sliding; 5 wrong attempts in 5 minutes lock login for 15). Logging out revokes all sessions.
 - **Password off** — the app is open to anyone who can reach the port; put an authenticating reverse proxy in front (Traefik forward-auth, Caddy `basic_auth`, nginx `auth_request`, an OIDC proxy). The app never sees credentials in this mode and that is intended: the proxy is the login.
 
-Independently of login, Host allowlisting, Origin checks, a per-launch token cookie and `X-Frame-Options`/`frame-ancestors` defend against DNS rebinding, CSRF and clickjacking.
+Independently of login, Host allowlisting, Origin checks, a per-launch token cookie, `X-Frame-Options`/`frame-ancestors` and a same-origin Content-Security-Policy defend against DNS rebinding, CSRF, clickjacking and injected scripts.
 
 ```caddyfile
 devices.example.com {

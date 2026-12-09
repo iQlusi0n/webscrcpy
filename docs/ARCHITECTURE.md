@@ -40,6 +40,7 @@ src/app/           browser (vanilla TS, no framework)
     demuxer.ts         WebSocket, channel strip, header parse, device-message reassembly
     codec.ts           WebCodecs probing, SPS/VPS/OBU parsing, avcC/hvcC/av1C, Annex-B→length-prefixed
     video.ts audio.ts  VideoDecoder/canvas with watchdog+recovery; AudioDecoder/worklet
+    audioWorklet.ts    the worklet's source text; build-web.ts writes it out as /audio-worklet.js
     control.ts         byte-exact encoders for every ControlMsg (tested against upstream vectors)
     input/             pointerState (pure), touch (DOM adapter), dpad, keyboard, text, uhid, clipboard
     toolbar.ts stats.ts dropPush.ts
@@ -83,7 +84,7 @@ Invariants worth knowing before touching this path:
 - Touch sends only `DOWN`/`UP`/`MOVE` per pointer id — never `POINTER_*`/`CANCEL`; scrcpy 5.0 derives the multi-pointer form (`PointerState` is the single source of truth).
 - `CONTROL` frames that arrive before the control socket exists are queued (≤64) and flushed after `METADATA`.
 - Congestion: never shed config packets; resume only at a keyframe after one `RESET_VIDEO`.
-- Reverse tunnel binds loopback only; `tunnelForward` is forced when `ADB_SERVER` is remote (reverse terminates at the adb *server's* loopback).
+- Reverse tunnel binds loopback only; `tunnelForward` is forced when `ADB_SERVER` is remote (reverse terminates at the adb *server's* loopback). The rule and the listener are dropped as soon as every scrcpy socket has connected, as scrcpy's own client does, so a server killed mid-stream leaves nothing on the device.
 - Every `release()`/`stop()`/`end()` is idempotent and runs the full teardown; `onError` xor `onDisconnect` fires exactly once.
 - The AV1 config packet is a 4-byte `av1C` record (MediaCodec `csd-0`), not a sequence-header OBU; the codec string comes from it, with the first keyframe's sequence header as fallback.
 - Typed text: a keycode is used only when the event's own modifiers reproduce `event.key` on a US layout; otherwise the character is sent. scrcpy silently drops what it cannot synthesise (anything but ASCII and its dead-key compositions), so such text is pasted with `SET_CLIPBOARD`. Pastes must not overlap: the device reads the clipboard some time after the ack, so a second paste sent too soon is inserted twice. `TextOutbox` (`input/text.ts`) keeps one paste in flight until its ack plus a settle delay, queues everything the keyboard sends meanwhile in order, joins adjacent texts, and recognises the device's echo of its own pastes so they never reach the host clipboard.
@@ -99,10 +100,13 @@ Invariants worth knowing before touching this path:
 - adb going away is not final. The tracker keeps retrying and, when the daemon is the server's own (no `ADB_SERVER`), starts it again; `adb connect` is bounded (`CONNECT_TIMEOUT_MS`) because adb itself waits minutes on an address that drops packets, and "already connected" counts as success.
 - When a stream fails to start, the reason shown is scrcpy-server's own last error line ("Display 99 not found"), waited for briefly (`STARTUP_ERROR_WAIT_MS`), not the socket error that follows it. Text for the user goes through `describeForUser`, which replaces the client library's wording for a lost device.
 - Labels live in the database, not in the tracker: a change is re-announced to every open `/ws/devices` through `AppServices.onLabelChange`.
+- `registerAdb` hands the core an `AdbHandle`: `status()` is read per request, so `/api/config` follows adb going away and coming back (a `/ws/devices` opened meanwhile is told at once), and `hasDevice()` lets the settings and label routes refuse a serial that is neither attached nor stored already.
 
 ## 4. Security invariants
 
-Order on every request: `//` in path → 404 · Host allowlist → Origin==Host on `/api` + non-GET → `wsc_token` on `/api/*` (exempt: `GET /api/config`) and **all** WS upgrades → auth gate (`password` mode) → route. Cookies: `wsc_token` Strict, `wsc_sid` Lax; `Secure`/`Partitioned` only when the loopback peer says `X-Forwarded-Proto: https`. Any string bound for adb or device argv passes a `validate.ts` guard first — add a guard, don't add a call site that skips one. Sessionless sockets (mode `off`) are tracked and closed when a password is set. The session slides on HTTP requests **and** WebSocket upgrades; whichever moves the DB expiry re-issues `wsc_sid` on its own response (the 101 for an upgrade), because the next request inside the touch interval will not.
+Order on every request: `//` in path → 404 · Host allowlist → Origin==Host on `/api` + non-GET → `wsc_token` on `/api/*` (exempt: `GET /api/config`) and **all** WS upgrades → auth gate (`password` mode) → route. Cookies: `wsc_token` Strict, `wsc_sid` Lax; `Secure`/`Partitioned` only when the loopback peer says `X-Forwarded-Proto: https`. Any string bound for adb or device argv passes a `validate.ts` guard first — add a guard, don't add a call site that skips one. Sessionless sockets (mode `off`) are tracked and closed when a password is set. The session slides on HTTP requests **and** WebSocket upgrades; whichever moves the DB expiry re-issues `wsc_sid` on its own response (the 101 for an upgrade), because the next request inside the touch interval will not. Setting or changing the password revokes every session and signs the caller in again in the same response.
+
+Every response carries a Content-Security-Policy: scripts, styles, connections and images from the server's own origin only (`script-src 'self'`, no inline script, no `eval`, no `blob:`), `object-src 'none'`, `base-uri 'none'`, and `frame-ancestors 'self'` plus the configured embedders. Two concessions, both needed: `style-src 'unsafe-inline'` because xterm writes a `<style>` element, and `data:`/`blob:` images. Anything new the page loads must come from `dist/public` (that is why the audio worklet is a file, not a blob URL); check the browser console for `securitypolicyviolation` after touching what the page loads.
 
 ## 5. Project rules (enforced; CI is `bun run check`)
 

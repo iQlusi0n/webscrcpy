@@ -2,6 +2,7 @@
 
 import { watch } from "node:fs";
 import { cp, mkdir, rm } from "node:fs/promises";
+import { AUDIO_WORKLET_FILE, AUDIO_WORKLET_SOURCE } from "../src/app/stream/audioWorklet.ts";
 
 const watchMode = process.argv.includes("--watch");
 const outdir = "dist/public";
@@ -23,6 +24,8 @@ async function build(): Promise<boolean> {
   for (const log of result.logs) console.error(log);
   if (!result.success) return false;
   await cp("public", outdir, { recursive: true });
+  // a file of its own, so the page can load it under `script-src 'self'` (see audioWorklet.ts)
+  await Bun.write(`${outdir}/${AUDIO_WORKLET_FILE}`, AUDIO_WORKLET_SOURCE);
   console.log(`web bundle built in ${(performance.now() - t0).toFixed(0)}ms`);
   return true;
 }

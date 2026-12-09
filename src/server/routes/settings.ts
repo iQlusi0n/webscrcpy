@@ -51,6 +51,12 @@ export function validateUserPatch(body: unknown, existingKeys: readonly string[]
 
 type FieldValidator = (v: unknown) => DeviceStreamSettings[keyof DeviceStreamSettings] | undefined;
 
+/** JSON carries numbers as numbers: "720" is a client bug, not something to coerce and store. */
+const intField =
+  (min: number, max: number): FieldValidator =>
+  (v) =>
+    typeof v === "number" ? parseIntInRange(v, min, max) : undefined;
+
 /** Each field's parser returns undefined when the value is unacceptable. */
 const DEVICE_FIELDS: Record<keyof DeviceStreamSettings, FieldValidator> = {
   videoCodec: (v) => (typeof v === "string" && VIDEO_CODEC_SET[v] === true ? (v as VideoCodec) : undefined),
@@ -60,11 +66,11 @@ const DEVICE_FIELDS: Record<keyof DeviceStreamSettings, FieldValidator> = {
   codecOptions: (v) => (isCodecOptions(v) ? v : undefined),
   audioEnabled: (v) => (typeof v === "boolean" ? v : undefined),
   fitToScreen: (v) => (typeof v === "boolean" ? v : undefined),
-  bitrate: (v) => parseIntInRange(v, 100_000, 200_000_000),
-  maxFps: (v) => parseIntInRange(v, 1, 240),
-  maxSize: (v) => parseIntInRange(v, 0, 8192),
-  displayId: (v) => parseIntInRange(v, 0, 1_000_000),
-  iFrameInterval: (v) => parseIntInRange(v, 0, 3600),
+  bitrate: intField(100_000, 200_000_000),
+  maxFps: intField(1, 240),
+  maxSize: intField(0, 8192),
+  displayId: intField(0, 1_000_000),
+  iFrameInterval: intField(0, 3600),
 };
 
 /**
@@ -95,7 +101,7 @@ function serialParam(url: URL): string {
   return serial;
 }
 
-export function registerSettingsRoutes(router: Router, stores: Stores): void {
+export function registerSettingsRoutes(router: Router, stores: Stores, isAttached: (serial: string) => boolean): void {
   const { settings } = stores;
 
   router.coreRoute("GET", "/api/settings", "auth", () => {
@@ -119,7 +125,10 @@ export function registerSettingsRoutes(router: Router, stores: Stores): void {
 
   router.coreRoute("PATCH", "/api/settings/device", "auth", async (ctx) => {
     const serial = serialParam(ctx.url);
-    const next = mergeDeviceSettings(settings.getDeviceSettings(serial), await ctx.json<unknown>());
+    const current = settings.getDeviceSettings(serial);
+    // a device that is neither attached nor configured before is a typo, or rows nobody will use
+    if (!isAttached(serial) && Object.keys(current).length === 0) throw new HttpError(404, "unknown device");
+    const next = mergeDeviceSettings(current, await ctx.json<unknown>());
     settings.setDeviceSettings(serial, next);
     return jsonResponse(next);
   });

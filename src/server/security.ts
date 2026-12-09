@@ -47,7 +47,7 @@ export class SecurityPolicy {
   private readonly token: Buffer;
   private readonly allowedHosts: Record<string, true> = {};
   readonly frameAncestors: readonly string[];
-  private readonly cspValue: string | undefined;
+  private readonly cspValue: string;
 
   constructor(opts: SecurityOptions) {
     this.token = randomBytes(32);
@@ -56,7 +56,21 @@ export class SecurityPolicy {
       if (n) this.allowedHosts[n] = true;
     }
     this.frameAncestors = opts.frameAncestors.map((o) => o.trim()).filter((o) => o.length > 0);
-    this.cspValue = this.frameAncestors.length ? `frame-ancestors 'self' ${this.frameAncestors.join(" ")}` : undefined;
+    // The page loads its own bundle and talks to its own origin, nothing else: an injected
+    // script, a foreign endpoint or a plugin has nowhere to come from. Inline styles stay
+    // allowed because the terminal (xterm) writes a <style> element; blob: and data: images
+    // are the screenshots and icons the page makes itself.
+    this.cspValue = [
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "connect-src 'self'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "form-action 'self'",
+      `frame-ancestors ${["'self'", ...this.frameAncestors].join(" ")}`,
+    ].join("; ");
   }
 
   get tokenValue(): string {
@@ -133,7 +147,7 @@ export class SecurityPolicy {
     h.set("X-Content-Type-Options", "nosniff");
     h.set("X-Frame-Options", "SAMEORIGIN");
     h.set("Referrer-Policy", "same-origin");
-    if (this.cspValue !== undefined) h.set("Content-Security-Policy", this.cspValue);
+    h.set("Content-Security-Policy", this.cspValue);
   }
 }
 

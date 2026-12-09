@@ -101,15 +101,26 @@ describe("cookies and forwarded proto", () => {
     expect(framed.tokenCookie(false)).toContain("SameSite=Strict");
   });
   test("security headers", () => {
+    const directives = (p: SecurityPolicy): Record<string, string> => {
+      const h = new Headers();
+      p.applyHeaders(h);
+      const csp = h.get("Content-Security-Policy") ?? "";
+      return Object.fromEntries(csp.split("; ").map((d) => [d.slice(0, d.indexOf(" ")), d.slice(d.indexOf(" ") + 1)]));
+    };
     const h = new Headers();
     policy.applyHeaders(h);
     expect(h.get("X-Frame-Options")).toBe("SAMEORIGIN");
     expect(h.get("X-Content-Type-Options")).toBe("nosniff");
-    expect(h.get("Content-Security-Policy")).toBeNull();
+    // scripts only from the server itself: no inline, no eval, no blob: or data: URLs
+    const csp = directives(policy);
+    expect(csp["script-src"]).toBe("'self'");
+    expect(csp["default-src"]).toBe("'self'");
+    expect(csp["connect-src"]).toBe("'self'");
+    expect(csp["object-src"]).toBe("'none'");
+    expect(csp["base-uri"]).toBe("'none'");
+    expect(csp["frame-ancestors"]).toBe("'self'");
     const framed = new SecurityPolicy({ allowedHosts: [], frameAncestors: ["https://a.example"] });
-    const h2 = new Headers();
-    framed.applyHeaders(h2);
-    expect(h2.get("Content-Security-Policy")).toBe("frame-ancestors 'self' https://a.example");
+    expect(directives(framed)["frame-ancestors"]).toBe("'self' https://a.example");
   });
   test("loopback detection", () => {
     expect(isLoopbackAddress("127.0.0.1")).toBe(true);

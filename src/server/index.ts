@@ -6,7 +6,7 @@ import { join } from "node:path";
 import scrcpyServerAsset from "../../assets/scrcpy-server" with { type: "file" };
 import pkg from "../../package.json" with { type: "json" };
 import { registerAdb } from "./adb/index.ts";
-import type { AdbStatus, AppServices } from "./app.ts";
+import type { AdbHandle, AppServices } from "./app.ts";
 import { AuthService } from "./auth/index.ts";
 import { loadConfig } from "./config.ts";
 import { backupDatabase, createStores, DB_BACKUP_FILE_NAME, DB_FILE_NAME, openDatabase } from "./db/index.ts";
@@ -46,12 +46,13 @@ async function main(): Promise<void> {
   const statics = new StaticFiles();
   const router = new Router({ auth, security, statics, log: log("http") });
 
-  let adbStatus: AdbStatus = { ok: false, message: "adb not initialised" };
-  registerConfigRoutes(router, { config, auth, version: pkg.version, adbStatus: () => adbStatus });
+  let adb: AdbHandle = { status: () => ({ ok: false, message: "adb not initialised" }), hasDevice: () => false };
+  const isAttached = (serial: string): boolean => adb.hasDevice(serial);
+  registerConfigRoutes(router, { config, auth, version: pkg.version, adbStatus: () => adb.status() });
   registerAuthRoutes(router, auth);
-  registerSettingsRoutes(router, stores);
+  registerSettingsRoutes(router, stores, isAttached);
   const labelListeners: Array<(serial: string) => void> = [];
-  registerLabelRoutes(router, stores, (serial) => {
+  registerLabelRoutes(router, stores, isAttached, (serial) => {
     for (const listener of labelListeners) listener(serial);
   });
 
@@ -78,7 +79,8 @@ async function main(): Promise<void> {
   };
   if (config.scrcpyServerPath) mainLog.warn(`using unverified scrcpy-server override: ${config.scrcpyServerPath}`);
 
-  adbStatus = await registerAdb(router, services);
+  adb = await registerAdb(router, services);
+  const adbStatus = adb.status();
   if (adbStatus.ok) mainLog.info(`adb ${adbStatus.version ?? ""} at ${adbStatus.path ?? "(server)"}`.trim());
   else mainLog.error(`adb unavailable: ${adbStatus.message ?? "unknown reason"}`);
 

@@ -103,8 +103,16 @@ export interface AppServices {
   onShutdown?(hook: () => void | Promise<void>): void;
 }
 
+/** What the core server gets back from the adb slice. */
+export interface AdbHandle {
+  /** Read at request time: adb can go away and come back while the server runs. */
+  status(): AdbStatus;
+  /** Whether a device with this serial is attached right now (in any state). */
+  hasDevice(serial: string): boolean;
+}
+
 /** Implemented by src/server/adb/index.ts. */
-export type RegisterAdb = (router: AppRouter, services: AppServices) => Promise<AdbStatus>;
+export type RegisterAdb = (router: AppRouter, services: AppServices) => Promise<AdbHandle>;
 export interface AdbStatus {
   ok: boolean;
   path?: string;

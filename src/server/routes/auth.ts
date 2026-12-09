@@ -45,6 +45,10 @@ export function registerAuthRoutes(router: Router, auth: AuthService): void {
     }
     auth.setPassword(body.newPassword);
     router.sockets.closeAllSessions("password changed");
-    return jsonResponse({ ok: true }, 200, { "Set-Cookie": clearSessionCookie(ctx.cookieAttrs) });
+    // Every session is gone, the caller's too. They have just set the password or proved they
+    // know the old one, so they get a new session instead of a trip through the login form.
+    const session = body.newPassword === "" ? undefined : auth.login(body.newPassword);
+    const cookie = session?.ok ? sessionCookie(session.token, ctx.cookieAttrs) : clearSessionCookie(ctx.cookieAttrs);
+    return jsonResponse({ ok: true }, 200, { "Set-Cookie": cookie });
   });
 }

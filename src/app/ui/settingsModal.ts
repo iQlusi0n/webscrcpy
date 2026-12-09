@@ -154,7 +154,8 @@ export class SettingsModal extends Modal {
           await api.auth.setPassword(body);
           await this.ctx.refreshConfig();
           status.textContent = "saved";
-          // Setting a password from mode 'off' does not log this browser in: go through the login view.
+          // The server signs this browser in with the new password. Should the browser have
+          // refused that cookie, the only way on is the login view.
           if (this.ctx.config.auth.mode === "password" && !this.ctx.config.auth.loggedIn) {
             this.close();
             this.ctx.restart();

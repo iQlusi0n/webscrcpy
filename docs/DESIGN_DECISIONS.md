@@ -135,7 +135,7 @@ Adopt ws-scrcpy-web's request-gating layers; drop its user/role system.
 1. Host allowlist (`localhost`, IP literals, configured domains) → DNS-rebinding defence on every request.
 2. Origin == Host on `/api/*` and all non-GET → CSRF.
 3. Per-launch random token cookie on document loads, required on `/api/*` and WS upgrades → blind cross-site requests fail.
-4. `X-Frame-Options: SAMEORIGIN` + CSP `frame-ancestors` opt-in list → clickjacking.
+4. `X-Frame-Options: SAMEORIGIN` + CSP `frame-ancestors` opt-in list → clickjacking. The same CSP limits scripts, styles and connections to the server's own origin, so injected markup cannot run or call out.
 5. **One optional password, no accounts.** Mode `password`: set via `AUTH_PASSWORD` or Settings; scrypt hash, 5-fails/5-min → 15-min lockout, 30-day sliding session cookie stored as SHA-256, logout revokes all sessions and live sockets. Mode `off`: no login at all; the operator puts an authenticating reverse proxy in front (Traefik forward-auth, Caddy `basic_auth`, nginx `auth_request`, OIDC proxy). There is no "admin" surface distinct from "user", so the incumbent's operator-proof ladder, `ALLOW_REMOTE_ADMIN`, roles, lockdown and last-admin guards all go.
 6. Every device-targeting string (serial, address, path, encoder name, codec options) validated against an allowlist regex *before* it reaches any shell or protocol call.
 

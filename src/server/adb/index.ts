@@ -14,7 +14,7 @@ export const registerAdb: RegisterAdb = async (router, services) => {
     const { service, status } = await startAdbService(services.config, log);
     if (!service) {
       log.error(status.message ?? "adb unavailable");
-      return status;
+      return { status: () => status, hasDevice: () => false };
     }
     const tracker = new DeviceTracker(service, services.log("devices"));
     await tracker.start();
@@ -24,9 +24,16 @@ export const registerAdb: RegisterAdb = async (router, services) => {
     registerShell(router, service, services);
     registerFiles(router, service, services);
     registerRoutes(router, service, services);
-    return status;
+    return {
+      status: () => {
+        const failure = tracker.adbFailure;
+        return failure === undefined ? status : { ...status, ok: false, message: failure };
+      },
+      hasDevice: (serial) => tracker.has(serial),
+    };
   } catch (error) {
     log.error(`adb setup failed: ${describe(error)}`);
-    return { ok: false, message: describe(error) };
+    const status = { ok: false, message: describe(error) };
+    return { status: () => status, hasDevice: () => false };
   }
 };

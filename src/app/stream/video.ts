@@ -67,6 +67,7 @@ export class VideoRenderer {
   private consecutiveFailures = 0;
   private pendingFrame: VideoFrame | null = null;
   private rafId = 0;
+  private fitFrame = 0;
   private stopped = false;
   private decodeFailed = false;
 
@@ -90,7 +91,15 @@ export class VideoRenderer {
     this.requestReset = opts.requestReset;
     this.onDecodeFailure = opts.onDecodeFailure;
     this.onPictureSize = opts.onPictureSize;
-    this.resizeObserver = new ResizeObserver(() => this.fit());
+    // fit() changes the size of what is observed; doing that inside the delivery raises a
+    // "ResizeObserver loop" error event on the page, so it runs in the next frame instead
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.fitFrame) return;
+      this.fitFrame = requestAnimationFrame(() => {
+        this.fitFrame = 0;
+        this.fit();
+      });
+    });
     this.resizeObserver.observe(this.container);
   }
 
@@ -194,6 +203,8 @@ export class VideoRenderer {
     this.clearWatchdog();
     this.resizeObserver.disconnect();
     if (this.rafId) cancelAnimationFrame(this.rafId);
+    if (this.fitFrame) cancelAnimationFrame(this.fitFrame);
+    this.fitFrame = 0;
     this.rafId = 0;
     this.pendingFrame?.close();
     this.pendingFrame = null;
