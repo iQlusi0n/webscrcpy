@@ -16,16 +16,16 @@ Taken in Chromium against the Android 14 emulator that CI uses.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/stream-landscape.png" alt="A landscape stream with the toolbar along the top and the stats overlay showing size, codec, encoder, bitrate and frame rates"><br>Landscape: the toolbar moves to the top; the stats overlay shows codec, encoder, bitrate and frame rates.</td>
-    <td width="50%"><img src="docs/screenshots/shell.png" alt="An interactive shell on the device in a terminal window"><br>An interactive shell on the device.</td>
+    <td valign="top" width="50%"><img src="docs/screenshots/stream-landscape.png" alt="A landscape stream with the toolbar along the top and the stats overlay showing size, codec, encoder, bitrate and frame rates"><br>Landscape: the toolbar moves to the top; the stats overlay shows codec, encoder, bitrate and frame rates.</td>
+    <td valign="top" width="50%"><img src="docs/screenshots/shell.png" alt="An interactive shell on the device in a terminal window"><br>An interactive shell on the device.</td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/files.png" alt="The file browser listing a folder on the device, with delete, download and upload"><br>File browser: upload, download and delete.</td>
-    <td><img src="docs/screenshots/devices.png" alt="The device list with a labelled device and its Connect, Configure, Shell and Files buttons"><br>Device list, live as devices come and go, with your own labels.</td>
+    <td valign="top"><img src="docs/screenshots/files.png" alt="The file browser listing a folder on the device, with delete, download and upload"><br>File browser: upload, download and delete.</td>
+    <td valign="top"><img src="docs/screenshots/devices.png" alt="The device list with a labelled device and its Connect, Configure, Shell and Files buttons"><br>Device list, live as devices come and go, with your own labels.</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/configure.png" alt="Per-device stream settings: video codec, encoder, frame rate, bitrate and audio" width="300"><br>Per-device stream settings, from what the device reports it can encode.</td>
-    <td align="center"><img src="docs/screenshots/mobile.png" alt="The same stream view in a phone-sized browser window" width="230"><br>The same page in a phone-sized browser.</td>
+    <td valign="top" align="center"><img src="docs/screenshots/configure.png" alt="Per-device stream settings: video codec, encoder, frame rate, bitrate and audio" width="300"><br>Per-device stream settings, from what the device reports it can encode.</td>
+    <td valign="top" align="center"><img src="docs/screenshots/mobile.png" alt="The same stream view in a phone-sized browser window" width="230"><br>The same page in a phone-sized browser.</td>
   </tr>
 </table>
 
