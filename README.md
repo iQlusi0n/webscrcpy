@@ -4,7 +4,30 @@
 
 Android screen mirroring and control from a browser. A single Bun binary pushes Genymobile's vanilla [scrcpy-server](https://github.com/Genymobile/scrcpy) to the phone over ADB and bridges its video/audio/control sockets onto one WebSocket; the browser decodes with WebCodecs and sends touch, keyboard, UHID mouse/keyboard, clipboard and files back.
 
+<p align="center">
+  <img src="docs/screenshots/stream.png" alt="A phone mirrored in the browser: the toolbar with keys, screenshot, rotate, clipboard and input modes beside the live picture" width="860">
+</p>
+
 Inspired by [ws-scrcpy-web](https://github.com/bilbospocketses/ws-scrcpy-web) (behaviour, not code). Design records live in `docs/` — the short version: Bun, no native addons, no runtime downloads, `adb` is yours, HTTPS is your reverse proxy's job, phones over USB first.
+
+## Screenshots
+
+Taken in Chromium against the Android 14 emulator that CI uses.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/stream-landscape.png" alt="A landscape stream with the toolbar along the top and the stats overlay showing size, codec, encoder, bitrate and frame rates"><br>Landscape: the toolbar moves to the top; the stats overlay shows codec, encoder, bitrate and frame rates.</td>
+    <td width="50%"><img src="docs/screenshots/shell.png" alt="An interactive shell on the device in a terminal window"><br>An interactive shell on the device.</td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/files.png" alt="The file browser listing a folder on the device, with delete, download and upload"><br>File browser: upload, download and delete.</td>
+    <td><img src="docs/screenshots/devices.png" alt="The device list with a labelled device and its Connect, Configure, Shell and Files buttons"><br>Device list, live as devices come and go, with your own labels.</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/configure.png" alt="Per-device stream settings: video codec, encoder, frame rate, bitrate and audio" width="300"><br>Per-device stream settings, from what the device reports it can encode.</td>
+    <td align="center"><img src="docs/screenshots/mobile.png" alt="The same stream view in a phone-sized browser window" width="230"><br>The same page in a phone-sized browser.</td>
+  </tr>
+</table>
 
 ## Requirements
 
