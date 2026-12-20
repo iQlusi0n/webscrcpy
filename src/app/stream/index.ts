@@ -31,6 +31,7 @@ const PROBE_TIMEOUT_MS = 8000;
 const NO_PICTURE_WINDOW = 30;
 const NO_PICTURE_CHECKS = 5;
 const LOCK_CHECK_INTERVAL_MS = 5000;
+const CALL_NOTE_MS = 5000;
 
 function fetchProbe(serial: string): Promise<ProbeResult | undefined> {
   const { promise, resolve } = Promise.withResolvers<ProbeResult | undefined>();
@@ -101,6 +102,9 @@ class StreamSession implements StreamHandle {
   private readonly statsCanvas: HTMLCanvasElement;
   private readonly lockedBanner: HTMLElement;
   private readonly decodeBanner: HTMLElement;
+  private readonly callNote: HTMLElement;
+  private callNoteText = "";
+  private callNoteTimer: number | undefined;
   private readonly toolbar: Toolbar;
   private readonly video: VideoRenderer;
   private readonly statsOverlay: StatsOverlay;
@@ -161,7 +165,11 @@ class StreamSession implements StreamHandle {
     this.decodeBanner.textContent =
       "This browser could not decode the video codec — pick another codec in Configure, or press Refresh";
     this.decodeBanner.hidden = true;
-    this.videoArea.append(this.stack, this.lockedBanner, this.decodeBanner);
+    this.callNote = document.createElement("div");
+    this.callNote.className = "stream-drop-toast stream-call-note";
+    this.callNote.setAttribute("role", "status");
+    this.callNote.hidden = true;
+    this.videoArea.append(this.stack, this.lockedBanner, this.decodeBanner, this.callNote);
 
     const dpadDefault = opts.dpadMode ?? opts.deviceKind === "tv";
     this.toolbar = new Toolbar(
@@ -207,7 +215,10 @@ class StreamSession implements StreamHandle {
     this.clipboard = new ClipboardSync(send, this.videoArea);
     this.dropPush = new DropPush(this.serial, this.videoArea);
     this.callAudio = opts.bluetoothAddress
-      ? new CallAudio(opts.bluetoothAddress, (view) => this.toolbar.setCallAudio(view))
+      ? new CallAudio(opts.bluetoothAddress, (view) => {
+          this.toolbar.setCallAudio(view);
+          this.showCallNote(view.note);
+        })
       : null;
     this.canvas.addEventListener("pointerdown", () => this.videoArea.focus({ preventScroll: true }));
     this.applyInputMode();
@@ -364,9 +375,24 @@ class StreamSession implements StreamHandle {
     this.audio = null;
   }
 
+  /** Says for a few seconds what the call button's tooltip keeps saying: a touch screen shows no tooltip, and a switch-on that failed shows nothing else. */
+  private showCallNote(note: string): void {
+    if (note === this.callNoteText) return;
+    this.callNoteText = note;
+    clearTimeout(this.callNoteTimer);
+    this.callNote.textContent = note;
+    this.callNote.hidden = note === "";
+    if (note)
+      this.callNoteTimer = window.setTimeout(() => {
+        this.callNote.hidden = true;
+      }, CALL_NOTE_MS);
+  }
+
   /** Everything that must stop once the stream is over: media, input handlers, decoder, file drops. */
   private teardown(): void {
     this.teardownMedia();
+    clearTimeout(this.callNoteTimer);
+    this.callNote.hidden = true;
     this.toolbar.destroy();
     this.touch.destroy();
     this.dpad.destroy();

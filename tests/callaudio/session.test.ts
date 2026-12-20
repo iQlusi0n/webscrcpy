@@ -195,6 +195,43 @@ describe("CallAudioSession", () => {
     expect(last()).toMatchObject({ link: null, call: false });
   });
 
+  test("the streams move when the nodes they were opened for are replaced", () => {
+    const { session, graph, listen } = setup();
+    session.start();
+    const { last } = listen();
+    graph().listener.added(SOURCE);
+    graph().listener.added(SINK);
+    // the same phone's source again, under the same name, before the old one is taken away
+    graph().listener.added({ ...SOURCE, id: 90 });
+    expect(graph().captures).toHaveLength(1);
+    graph().listener.removed(SOURCE.id);
+    expect(graph().captures[0]?.closed).toBe(true);
+    expect(graph().playbacks[0]?.closed).toBe(true);
+    expect(graph().captures).toHaveLength(2);
+    expect(graph().captures[1]?.closed).toBe(false);
+    expect(last()?.call).toBe(true);
+  });
+
+  test("a second phone's call is taken up when the first one's ends, and the link says whose it is", () => {
+    const other = "AA:BB:CC:DD:EE:FF";
+    const { session, graph, listen } = setup();
+    session.start();
+    const { last } = listen();
+    graph().listener.added(SOURCE);
+    graph().listener.added(SINK);
+    graph().listener.added({ id: 80, kind: "node", props: { "node.name": "bluez_input.AA_BB_CC_DD_EE_FF.0" } });
+    graph().listener.added({ id: 81, kind: "node", props: { "node.name": "bluez_output.AA_BB_CC_DD_EE_FF.1" } });
+    expect(graph().captures).toHaveLength(1);
+    expect(last()).toMatchObject({ link: ADDRESS, call: true });
+
+    // the first phone's sink lingers; its call is over all the same
+    graph().listener.removed(SOURCE.id);
+    expect(graph().playbacks[0]?.closed).toBe(true);
+    expect(graph().captures[1]?.target).toBe("bluez_input.AA_BB_CC_DD_EE_FF.0");
+    expect(graph().playbacks[1]?.target).toBe("bluez_output.AA_BB_CC_DD_EE_FF.1");
+    expect(last()).toMatchObject({ link: other, call: true });
+  });
+
   test("the far end reaches only those who joined", () => {
     const { session, graph, listen } = setup();
     session.start();

@@ -238,6 +238,15 @@
   pointer-events: none;
 }
 
+/* above the file-drop toast so both stay readable; a sentence, so it may wrap */
+.stream-drop-toast.stream-call-note {
+  bottom: 92px;
+  /* else it shrinks to the half of the picture right of its left edge */
+  width: max-content;
+  white-space: normal;
+  text-align: center;
+}
+
 /* The toast as a question: "<name> already exists" with Replace / Skip. A bar across the video
    area rather than a shrink-to-fit pill: the text wraps as text and the buttons drop to their
    own line when the picture is narrow. */

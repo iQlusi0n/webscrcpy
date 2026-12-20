@@ -66,6 +66,11 @@ jobs:
           for path in / /index.js /index.css /audio-worklet.js /callAudioWorklet.js /favicon.svg; do
             curl -fsS -o /dev/null "http://127.0.0.1:8000$path"
           done
+          # the worker answers on its own time: its first line may come after the pages above
+          for _ in $(seq 1 50); do
+            grep -q '\[call-audio\]' "$data/server.log" && break
+            sleep 0.2
+          done
           grep -q '\[call-audio\]' "$data/server.log"
           if grep -q 'audio worker failed' "$data/server.log"; then exit 1; fi
           ./dist/webscrcpy --healthcheck

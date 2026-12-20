@@ -131,8 +131,9 @@ export function monoS16FormatPod(rate: number): Uint8Array {
  * Bytes waiting to be played: a jitter buffer. The writer and the reader run on different
  * clocks and neither is punctual, so playing starts only once `prime` bytes are waiting, and
  * starts over after the queue has run dry; until then the reader gets silence. Bounded the other
- * way too: beyond `capacity` the oldest audio is dropped, so a writer that runs fast costs a
- * jump, not a delay that never goes away.
+ * way too: with more than `capacity` waiting, all but the newest `prime` bytes are dropped, so a
+ * writer that runs fast or a reader that stalled costs one jump, not a delay that stays for the
+ * rest of the call.
  */
 export class PcmQueue {
   private readonly chunks: Uint8Array[] = [];
@@ -146,7 +147,7 @@ export class PcmQueue {
 
   constructor(
     private readonly capacity: number,
-    private readonly prime = 0,
+    private readonly prime: number,
   ) {}
 
   get size(): number {
@@ -157,13 +158,12 @@ export class PcmQueue {
     if (pcm.length === 0) return;
     this.chunks.push(pcm);
     this.queued += pcm.length;
-    const excess = this.queued - this.capacity;
-    if (excess > 0) {
-      // whole samples only, or everything after would be shifted by a byte
-      const drop = excess + (excess % BYTES_PER_SAMPLE);
-      this.skip(drop);
-      this.dropped += drop;
-    }
+    if (this.queued <= this.capacity) return;
+    const excess = this.queued - Math.min(this.prime, this.capacity);
+    // whole samples only, or everything after would be shifted by a byte
+    const drop = excess + (excess % BYTES_PER_SAMPLE);
+    this.dropped += Math.min(drop, this.queued);
+    this.skip(drop);
   }
 
   /** Fills `out` from the queue and zeroes whatever the queue could not supply. Returns the bytes supplied. */

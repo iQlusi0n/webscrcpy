@@ -62,6 +62,15 @@ interface Member {
   joined: boolean;
 }
 
+/** One phone's two audio nodes. The ids tell a node that came back under its old name from the one that left. */
+interface NodePair {
+  address: string;
+  source: string;
+  sink: string;
+  sourceId: number;
+  sinkId: number;
+}
+
 /** What a graph object is to the hands-free link, if anything. */
 export function classifyHeadsetObject(object: GraphObject): HeadsetObject | undefined {
   const name = object.props["node.name"] ?? "";
@@ -89,6 +98,8 @@ export class CallAudioSession {
   private talker: Member | undefined;
   private capture: CaptureStream | undefined;
   private playback: PlaybackStream | undefined;
+  /** the nodes the open streams were made for */
+  private streamPair: NodePair | undefined;
   private unavailable: string | undefined = CONNECTING;
   private attempt = 0;
   private cancelReconnect: (() => void) | undefined;
@@ -148,8 +159,10 @@ export class CallAudioSession {
     return { available: true, link: this.linkAddress() ?? null, call: this.capture !== undefined };
   }
 
-  /** The phone whose audio is up, else the first one the graph lists as a device. */
+  /** The phone whose call the streams carry, else one with a node, else the first one the graph lists as a device. */
   private linkAddress(): string | undefined {
+    const pair = this.nodePair();
+    if (pair) return pair.address;
     let first: string | undefined;
     for (const object of this.objects.values()) {
       if (object.role !== "device") return object.address;
@@ -227,26 +240,34 @@ export class CallAudioSession {
     this.evaluate();
   }
 
-  /** Opens the streams when a phone's source and sink are both there, closes them when either is gone. */
+  /**
+   * Opens the streams when a phone's source and sink are both there, closes them when either is
+   * gone, and moves them when the pair is no longer the one they were opened for: a stream stays
+   * on the node it was linked to, and not every stream left on a dead node reports its end.
+   */
   private evaluate(): void {
     const pair = this.nodePair();
-    if (!pair) this.closeStreams();
-    else if (!this.capture) this.openStreams(pair.source, pair.sink);
+    const open = this.streamPair;
+    if (open && (pair?.sourceId !== open.sourceId || pair.sinkId !== open.sinkId)) this.closeStreams();
+    if (pair && !this.capture) this.openStreams(pair);
     this.announce();
   }
 
-  private nodePair(): { source: string; sink: string } | undefined {
-    for (const source of this.objects.values()) {
+  /** The first phone, in the order the graph announced them, whose source and sink are both there. */
+  private nodePair(): NodePair | undefined {
+    for (const [sourceId, source] of this.objects) {
       if (source.role !== "source") continue;
-      for (const sink of this.objects.values())
-        if (sink.role === "sink" && sink.address === source.address) return { source: source.name, sink: sink.name };
+      for (const [sinkId, sink] of this.objects)
+        if (sink.role === "sink" && sink.address === source.address)
+          return { address: source.address, source: source.name, sink: sink.name, sourceId, sinkId };
     }
     return undefined;
   }
 
-  private openStreams(source: string, sink: string): void {
+  private openStreams(pair: NodePair): void {
     const graph = this.graph;
     if (!graph) return;
+    this.streamPair = pair;
     const onEnd = (reason: string): void => {
       // a stream of a graph we have already given up on
       if (this.graph !== graph) return;
@@ -258,7 +279,7 @@ export class CallAudioSession {
     };
     try {
       this.capture = graph.capture({
-        target: source,
+        target: pair.source,
         rate: CALL_AUDIO_RATE,
         name: "webscrcpy-call-ear",
         onEnd,
@@ -266,7 +287,12 @@ export class CallAudioSession {
           for (const member of this.members) if (member.joined) member.listener.ear(pcm);
         },
       });
-      this.playback = graph.playback({ target: sink, rate: CALL_AUDIO_RATE, name: "webscrcpy-call-microphone", onEnd });
+      this.playback = graph.playback({
+        target: pair.sink,
+        rate: CALL_AUDIO_RATE,
+        name: "webscrcpy-call-microphone",
+        onEnd,
+      });
     } catch (error) {
       this.deps.log.warn(`could not open the call audio: ${error instanceof Error ? error.message : String(error)}`);
       this.closeStreams();
@@ -288,5 +314,6 @@ export class CallAudioSession {
     this.playback?.close();
     this.capture = undefined;
     this.playback = undefined;
+    this.streamPair = undefined;
   }
 }

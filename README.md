@@ -128,7 +128,7 @@ What to know before switching it on:
 
 ## Features
 
-Device list (live via `track-devices`) · stream with H.264/H.265/AV1/VP8/VP9 + Opus/AAC/FLAC/PCM · touch, scroll, keyboard, text, UHID keyboard+mouse (pointer lock), D-pad mode for TVs · clipboard both ways · screenshot · stats overlay · per-device stream settings · interactive shell (`shell,v2,pty`) · file browser (list/upload/download/delete over `sync:`) · sleep/wake · labels · users, roles, sign-in · dark/light theme · call audio over the host's Bluetooth (optional).
+Device list (live via `track-devices`) · stream with H.264/H.265/AV1/VP8/VP9 + Opus/AAC/FLAC/PCM · touch, scroll, keyboard, text, UHID keyboard+mouse (pointer lock), D-pad mode for TVs · clipboard both ways · screenshot · stats overlay · per-device stream settings · interactive shell (`shell,v2,pty`) · file browser (list/upload/download/delete over `sync:`) · sleep/wake · labels · optional password · dark/light theme · call audio over the host's Bluetooth (optional).
 
 Not in v1: network scanning, QR pairing, in-app HTTPS, in-app updates, Windows.
 

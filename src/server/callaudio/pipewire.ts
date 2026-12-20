@@ -43,7 +43,7 @@ const PUMP_MAX_ROUNDS = 8;
 
 /** What a playback stream asks for when PipeWire does not say how much it wants. */
 const DEFAULT_QUANTUM_MS = 20;
-/** Queued audio beyond this is dropped, and playing waits for the smaller amount (see PcmQueue). */
+/** With more than this queued the queue falls back to the smaller amount, which is also what playing waits for (see PcmQueue). */
 const PLAYBACK_QUEUE_MS = 240;
 const PLAYBACK_PRIME_MS = 80;
 
@@ -113,9 +113,18 @@ type Handle = Pointer | bigint;
 type Address = Handle | number;
 
 let library: PipeWireLibrary | undefined;
+/** Why the library that was loaded is of no use. It stays loaded, and every further dlopen would leave its compiled bindings behind. */
+let unusable: string | undefined;
+
+/**
+ * Memory a native call reads through a pointer stored in another block. Nothing in JavaScript
+ * refers to it once its address has been written down, so it is parked here until the call returns.
+ */
+const lent: unknown[] = [];
 
 /** Opens the library once per process; a later failure to connect does not reopen it. */
 function loadLibrary(): PipeWireLibrary {
+  if (unusable !== undefined) throw new Error(unusable);
   if (library) return library;
   let lib: PipeWireLibrary;
   try {
@@ -125,8 +134,10 @@ function loadLibrary(): PipeWireLibrary {
   }
   const version = String(lib.pw_get_library_version());
   const [major = 0, minor = 0] = version.split(".").map(Number);
-  if (major < MIN_VERSION[0] || (major === MIN_VERSION[0] && minor < MIN_VERSION[1]))
-    throw new Error(`PipeWire ${version} is too old; ${MIN_VERSION.join(".")} or newer is needed`);
+  if (major < MIN_VERSION[0] || (major === MIN_VERSION[0] && minor < MIN_VERSION[1])) {
+    unusable = `PipeWire ${version} is too old; ${MIN_VERSION.join(".")} or newer is needed`;
+    throw new Error(unusable);
+  }
   lib.pw_init(null, null);
   library = lib;
   return lib;
@@ -165,7 +176,6 @@ function readDict(dict: Address | null): Record<string, string> {
 /** `pw_properties` from a record; the caller hands ownership to PipeWire. */
 function properties(lib: PipeWireLibrary, entries: Record<string, string>): Handle | null {
   const pairs = Object.entries(entries);
-  // keeps every string alive until pw_properties_new_dict has copied them
   const strings = pairs.map(([key, value]) => [cString(key), cString(value)] as const);
   const items = struct(pairs.length * SPA_DICT_ITEM.bytes);
   strings.forEach(([key, value], i) => {
@@ -175,17 +185,23 @@ function properties(lib: PipeWireLibrary, entries: Record<string, string>): Hand
   const dict = struct(16);
   dict.setUint32(SPA_DICT.nItems, pairs.length, true);
   setPointer(dict, SPA_DICT.items, ptr(items));
-  return lib.pw_properties_new_dict(ptr(dict));
+  lent.push(strings, items);
+  const handle = lib.pw_properties_new_dict(ptr(dict));
+  lent.length = 0;
+  return handle;
 }
 
 interface OpenStream {
+  /** the node the stream is linked to is running, so `process` is being called */
+  streaming: boolean;
   destroy(): void;
   /**
-   * The listener hook and event table PipeWire points at for as long as the stream exists. Held
-   * here, not in a closure: a variable a closure never reads is not kept alive for it, and the
-   * collector reusing this memory makes PipeWire jump through whatever lands there.
+   * The listener hook and event table PipeWire points at for as long as the stream exists, and
+   * the format it read while connecting. Held here, not in a closure: a variable a closure never
+   * reads is not kept alive for it, and the collector reusing this memory makes PipeWire jump
+   * through whatever lands there.
    */
-  readonly pinned: readonly DataView[];
+  readonly pinned: readonly ArrayBufferView[];
 }
 
 class PipeWireGraph implements Graph {
@@ -306,7 +322,13 @@ class PipeWireGraph implements Graph {
       }
       lib.pw_stream_queue_buffer(handle, buffer);
     });
-    return { write: (pcm) => queue.push(pcm), close: () => this.closeStream(stream) };
+    return {
+      // Not before the sink takes audio: what waited while the link came up would be heard late for the rest of the call.
+      write: (pcm) => {
+        if (stream.streaming) queue.push(pcm);
+      },
+      close: () => this.closeStream(stream),
+    };
   }
 
   close(): void {
@@ -346,8 +368,23 @@ class PipeWireGraph implements Graph {
     const handle = lib.pw_stream_new(this.core, ptr(cString(options.name)), props);
     if (handle === null) throw new Error(`PipeWire could not create the stream "${options.name}"`);
 
+    // The stream's own: closed with it, where the graph's would pile up over every call until the connection closes.
+    const callbacks: JSCallback[] = [];
+    const events = struct(STREAM_EVENTS.bytes);
+    const hook = struct(SPA_HOOK_BYTES);
+    const pod = monoS16FormatPod(options.rate);
+    const params = struct(8);
     let ended = false;
     let wasStreaming = false;
+    const stream: OpenStream = {
+      streaming: false,
+      destroy: () => {
+        ended = true;
+        lib.pw_stream_destroy(handle);
+        for (const callback of callbacks) callback.close();
+      },
+      pinned: [events, hook, pod, params],
+    };
     const end = (reason: string): void => {
       if (ended) return;
       ended = true;
@@ -358,33 +395,30 @@ class PipeWireGraph implements Graph {
         options.onEnd(reason);
       });
     };
-    const events = struct(STREAM_EVENTS.bytes);
-    const hook = struct(SPA_HOOK_BYTES);
     events.setUint32(0, PW_VERSION_STREAM_EVENTS, true);
-    const onState = this.callback(["ptr", "i32", "i32", "ptr"], (_data, _old, state, error) => {
-      if (state === PW_STREAM_STATE_STREAMING) wasStreaming = true;
-      else if (state === PW_STREAM_STATE_ERROR)
-        end(error ? new CString(error as Address).toString() : "the audio stream failed");
-      else if (state === PW_STREAM_STATE_UNCONNECTED && wasStreaming) end(`"${options.target}" went away`);
-    });
-    const onProcess = this.callback(["ptr"], () => {
-      if (!ended) process(handle);
-    });
+    const onState = this.callback(
+      ["ptr", "i32", "i32", "ptr"],
+      (_data, _old, state, error) => {
+        stream.streaming = state === PW_STREAM_STATE_STREAMING;
+        if (state === PW_STREAM_STATE_STREAMING) wasStreaming = true;
+        else if (state === PW_STREAM_STATE_ERROR)
+          end(error ? new CString(error as Address).toString() : "the audio stream failed");
+        else if (state === PW_STREAM_STATE_UNCONNECTED && wasStreaming) end(`"${options.target}" went away`);
+      },
+      callbacks,
+    );
+    const onProcess = this.callback(
+      ["ptr"],
+      () => {
+        if (!ended) process(handle);
+      },
+      callbacks,
+    );
     setPointer(events, STREAM_EVENTS.stateChanged, onState);
     setPointer(events, STREAM_EVENTS.process, onProcess);
     lib.pw_stream_add_listener(handle, ptr(hook), ptr(events), null);
-
-    const stream: OpenStream = {
-      destroy: () => {
-        ended = true;
-        lib.pw_stream_destroy(handle);
-      },
-      pinned: [events, hook],
-    };
     this.streams.add(stream);
 
-    const pod = monoS16FormatPod(options.rate);
-    const params = struct(8);
     setPointer(params, 0, ptr(pod));
     const result = lib.pw_stream_connect(
       handle,
@@ -417,8 +451,12 @@ class PipeWireGraph implements Graph {
     return view;
   }
 
-  /** A C function pointer for `handler`; it lives until the graph closes. Nothing it throws may reach C. */
-  private callback(args: Array<"ptr" | "u32" | "i32">, handler: (...values: unknown[]) => void): Handle | null {
+  /** A C function pointer for `handler`; it lives until its `owner` closes it. Nothing it throws may reach C. */
+  private callback(
+    args: Array<"ptr" | "u32" | "i32">,
+    handler: (...values: unknown[]) => void,
+    owner: JSCallback[] = this.callbacks,
+  ): Handle | null {
     const callback = new JSCallback(
       (...values: unknown[]) => {
         try {
@@ -431,7 +469,7 @@ class PipeWireGraph implements Graph {
       },
       { args, returns: "void" },
     );
-    this.callbacks.push(callback);
+    owner.push(callback);
     return callback.ptr;
   }
 

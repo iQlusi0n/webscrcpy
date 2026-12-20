@@ -28,12 +28,16 @@ interface AudioPath {
   context: AudioContext;
   media: MediaStream;
   ear: AudioWorkletNode;
+  /** The microphone's side of the graph. Referenced for as long as the path is: browsers have collected a source node that only the graph still held, and its audio stopped with it. */
+  microphone: AudioNode[];
 }
 
 export class CallAudio {
   private ws: WebSocket | null = null;
   private status: CallAudioStatus | null = null;
   private path: AudioPath | null = null;
+  /** the context of a switch-on that is still waiting, for the user's answer to the microphone prompt at the longest */
+  private opening: AudioContext | null = null;
   private on = false;
   private muted = false;
   private failure = "";
@@ -54,8 +58,10 @@ export class CallAudio {
     const status = this.status;
     const taken = status?.microphone === "taken";
     let note = this.failure;
-    if (!note && this.on && taken) note = "another browser holds the microphone; you can listen";
-    else if (!note && this.on && !status?.call) note = "waiting for a call on the phone";
+    // only once the microphone is open: until then the browser's own prompt is what there is to read
+    const ready = this.on && this.path !== null;
+    if (!note && ready && taken) note = "another browser holds the microphone; you can listen";
+    else if (!note && ready && !status?.call) note = "waiting for a call on the phone";
     return {
       offered: this.offered,
       on: this.on,
@@ -73,30 +79,44 @@ export class CallAudio {
 
   async setOn(on: boolean): Promise<void> {
     if (this.stopped || on === this.on) return;
-    this.on = on;
-    this.failure = "";
-    const generation = ++this.generation;
     if (!on) {
-      this.send({ type: "leave" });
-      this.closePath();
-      this.publish();
+      this.switchOff("");
       return;
     }
+    this.on = true;
+    this.failure = "";
+    const generation = ++this.generation;
     this.publish();
+    let path: AudioPath;
     try {
-      const path = await this.openPath();
-      if (generation !== this.generation) {
-        closeAudioPath(path);
-        return;
-      }
-      this.path = path;
-      this.applyMute();
-      this.send({ type: "join" });
+      path = await this.openPath();
     } catch (error) {
-      if (generation !== this.generation) return;
-      this.on = false;
-      this.failure = `microphone not available: ${error instanceof Error ? error.message : String(error)}`;
+      if (generation === this.generation)
+        this.switchOff(`microphone not available: ${error instanceof Error ? error.message : String(error)}`);
+      return;
     }
+    if (generation !== this.generation) {
+      closeAudioPath(path);
+      return;
+    }
+    this.path = path;
+    // unplugged, or taken away in the browser's or the system's settings: stopping it ourselves does not come here
+    for (const track of path.media.getAudioTracks())
+      track.onended = () => {
+        if (this.path === path) this.switchOff("the microphone went away");
+      };
+    this.applyMute();
+    this.send({ type: "join" });
+    this.publish();
+  }
+
+  /** Also gives up the call's microphone on the server, which nobody else gets while this page holds it. */
+  private switchOff(failure: string): void {
+    this.on = false;
+    this.failure = failure;
+    this.generation++;
+    this.send({ type: "leave" });
+    this.closePath();
     this.publish();
   }
 
@@ -163,6 +183,7 @@ export class CallAudio {
   private async openPath(): Promise<AudioPath> {
     if (!navigator.mediaDevices) throw new Error("this page is not a secure origin");
     const context = new AudioContext({ latencyHint: "interactive" });
+    this.opening = context;
     let media: MediaStream | undefined;
     try {
       media = await navigator.mediaDevices.getUserMedia({
@@ -177,7 +198,8 @@ export class CallAudio {
         channelCountMode: "explicit",
       });
       microphone.port.onmessage = (event: MessageEvent<Int16Array>) => this.onMicrophoneFrame(event.data);
-      context.createMediaStreamSource(media).connect(microphone);
+      const source = context.createMediaStreamSource(media);
+      source.connect(microphone);
       // A node is only run while it leads to the output; this one writes nothing there.
       const sink = context.createGain();
       sink.gain.value = 0;
@@ -188,16 +210,21 @@ export class CallAudio {
         outputChannelCount: [1],
       });
       ear.connect(context.destination);
-      return { context, media, ear };
+      return { context, media, ear, microphone: [source, microphone, sink] };
     } catch (error) {
       closeAudioPath({ context, media });
       throw error;
+    } finally {
+      if (this.opening === context) this.opening = null;
     }
   }
 
   private onMicrophoneFrame(frame: Int16Array): void {
     const ws = this.ws;
-    if (this.muted || !this.on || this.status?.call !== true || ws?.readyState !== WebSocket.OPEN) return;
+    const status = this.status;
+    if (this.muted || !this.on || status?.call !== true || ws?.readyState !== WebSocket.OPEN) return;
+    // the server would drop it: the microphone is somebody else's until they leave
+    if (status.microphone === "taken") return;
     const out = new Uint8Array(FRAME_HEADER_BYTES + frame.byteLength);
     out[0] = CallAudioFrame.PCM;
     out.set(new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength), FRAME_HEADER_BYTES);
@@ -210,6 +237,8 @@ export class CallAudio {
   }
 
   private closePath(): void {
+    if (this.opening) closeAudioPath({ context: this.opening });
+    this.opening = null;
     if (this.path) closeAudioPath(this.path);
     this.path = null;
   }

@@ -18,7 +18,7 @@ const SEPARATOR = "::";
 const ADB_LOST = "lost contact with the adb server; trying to bring it back";
 const SCREEN_POLL_COMMAND = "dumpsys power 2>/dev/null | grep -m1 mWakefulness";
 
-const DETAILS_COMMAND = [
+const DETAILS = [
   "getprop ro.product.manufacturer",
   "getprop ro.product.model",
   "getprop ro.build.version.release",
@@ -27,9 +27,14 @@ const DETAILS_COMMAND = [
   "pm has-feature android.software.leanback 2>/dev/null",
   "wm size",
   "wm density",
-  "settings get secure bluetooth_address 2>/dev/null",
-].join(`; echo '${SEPARATOR}'; `);
+];
+/** Asked only where the server offers call audio; the address is what tells whose call the host carries. */
+const BLUETOOTH_DETAIL = "settings get secure bluetooth_address 2>/dev/null";
 const BLUETOOTH_ADDRESS = /^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/;
+
+export function detailsCommand(bluetooth: boolean): string {
+  return (bluetooth ? [...DETAILS, BLUETOOTH_DETAIL] : DETAILS).join(`; echo '${SEPARATOR}'; `);
+}
 
 export type DeviceListener = (message: DeviceListMessage) => void;
 
@@ -42,7 +47,7 @@ export interface DeviceDetails {
   bluetoothAddress?: string;
 }
 
-/** Pure: parse the combined output of DETAILS_COMMAND. */
+/** Pure: parse the combined output of `detailsCommand`. */
 export function parseDeviceDetails(output: string): DeviceDetails {
   const parts = output.split(SEPARATOR).map((part) => part.trim());
   const [
@@ -95,12 +100,16 @@ export class DeviceTracker {
   private daemonOk = true;
   private stopped = false;
 
+  private readonly detailsCommand: string;
+
   constructor(
     private readonly service: AdbService,
     private readonly log: Logger,
-    /** whether descriptors carry `bluetoothAddress` (only while the server offers call audio) */
-    private readonly reportBluetooth = false,
-  ) {}
+    /** whether devices are asked for their `bluetoothAddress` (only while the server offers call audio) */
+    reportBluetooth = false,
+  ) {
+    this.detailsCommand = detailsCommand(reportBluetooth);
+  }
 
   async start(): Promise<void> {
     this.observer = await this.service.client.trackDevices();
@@ -186,9 +195,8 @@ export class DeviceTracker {
         if (device?.state !== "device" || this.stopped) return;
         try {
           const adb = await this.service.getAdb(serial);
-          const output = await adb.subprocess.noneProtocol.spawnWaitText(DETAILS_COMMAND);
+          const output = await adb.subprocess.noneProtocol.spawnWaitText(this.detailsCommand);
           const details = parseDeviceDetails(output);
-          if (!this.reportBluetooth) delete details.bluetoothAddress;
           const target = this.devices.get(serial);
           if (!target) return;
           Object.assign(target, details);

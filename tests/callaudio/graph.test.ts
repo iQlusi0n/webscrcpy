@@ -31,7 +31,7 @@ describe("monoS16FormatPod", () => {
 
 describe("PcmQueue", () => {
   test("hands out what was pushed, in order, across chunk boundaries", () => {
-    const queue = new PcmQueue(64);
+    const queue = new PcmQueue(64, 0);
     queue.push(bytes(1, 2, 3, 4));
     queue.push(bytes(5, 6));
     const first = new Uint8Array(3);
@@ -43,7 +43,7 @@ describe("PcmQueue", () => {
   });
 
   test("pads with silence when it runs dry, over whatever the buffer held before", () => {
-    const queue = new PcmQueue(64);
+    const queue = new PcmQueue(64, 0);
     queue.push(bytes(7, 8));
     const out = new Uint8Array(6).fill(0xff);
     expect(queue.pull(out)).toBe(2);
@@ -80,14 +80,39 @@ describe("PcmQueue", () => {
     expect([...out]).toEqual([5, 6]);
   });
 
-  test("drops the oldest audio beyond its capacity and keeps sample alignment", () => {
-    const queue = new PcmQueue(4);
+  test("over its capacity it falls back to the priming amount, newest audio kept", () => {
+    const queue = new PcmQueue(8, 4);
+    queue.push(bytes(1, 2, 3, 4, 5, 6));
+    queue.push(bytes(7, 8));
+    expect(queue.dropped).toBe(0);
+    queue.push(bytes(9, 10));
+    expect(queue.dropped).toBe(6);
+    expect(queue.size).toBe(4);
+    const out = new Uint8Array(4);
+    expect(queue.pull(out)).toBe(4);
+    expect([...out]).toEqual([7, 8, 9, 10]);
+  });
+
+  test("a reader that stalled does not leave the queue full for good", () => {
+    const queue = new PcmQueue(16, 4);
+    const out = new Uint8Array(2);
+    // the reader is away for nine pushes, then both run at the same pace
+    for (let i = 0; i < 9; i++) queue.push(bytes(i, i));
+    for (let i = 9; i < 20; i++) {
+      queue.push(bytes(i, i));
+      queue.pull(out);
+    }
+    // what waits is the delay: the priming amount again, not the capacity
+    expect(queue.size).toBe(4);
+    expect([...out]).toEqual([17, 17]);
+  });
+
+  test("drops whole samples when an odd amount is over", () => {
+    const queue = new PcmQueue(4, 2);
     queue.push(bytes(1, 2, 3, 4));
     queue.push(bytes(5, 6, 7));
-    // 3 bytes too many: 4 are dropped so the next sample still starts on an even byte
-    expect(queue.dropped).toBe(4);
-    const out = new Uint8Array(3);
-    expect(queue.pull(out)).toBe(3);
-    expect([...out]).toEqual([5, 6, 7]);
+    // 5 bytes over the priming amount: 6 go, so the next sample still starts on an even byte
+    expect(queue.dropped).toBe(6);
+    expect(queue.size).toBe(1);
   });
 });
