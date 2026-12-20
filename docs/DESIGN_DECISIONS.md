@@ -60,6 +60,7 @@ Decision records for a browser-based Android mirroring/control app. Each entry: 
 
 **Costs / risks.**
 - **Native addons** are not a safe path on Bun (N-API coverage is partial). Rule: **no native addons, ever.** Every dependency must be pure JS/TS. This is a feature — it is what makes `--compile` trivially portable.
+- **One exception: `bun:ffi` in `src/server/callaudio/pipewire.ts`.** Call audio (docs/plans/call-audio.md) has to speak to the host's PipeWire, and nothing pure-JS does. The file calls `libpipewire-0.3.so.0` as found on the host: nothing native is shipped, the binary stays as portable as before, and the library is opened only when `CALL_AUDIO=1`. Bun calls its FFI experimental; a fault there ends the whole server, which is why the feature is opt-in and the binding is one file behind an interface that a worker or a helper process could implement instead. No other file may import `bun:ffi`.
 - **Velopack** (ws-scrcpy-web's updater) has no Bun story. We don't ship an updater at all (D11).
 - **Windows PTY** is not implemented in Bun. Out of scope (D11).
 - **Ecosystem edge cases**: `node:` compat is good but not total. Mitigation: `bun test` on every PR, no transitive native deps (`bun pm ls` check in CI).

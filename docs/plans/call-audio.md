@@ -1,6 +1,6 @@
 # Plan: call audio
 
-**Status: decisions in section 4 are made; nothing in this document is built.** Branch `feature/call-audio`.
+**Status: decisions in section 4 are made; being built on branch `feature/call-audio`.**
 
 Use the browser's microphone and speakers for the phone's calls: the host becomes the phone's Bluetooth hands-free headset, and webscrcpy carries the call audio between that link and the page. Dialling and answering stay on the mirrored screen.
 
@@ -27,12 +27,13 @@ Not known: calls longer than 55 s, incoming calls, VoIP apps, end-to-end delay, 
 In:
 
 - Two-way call audio between one browser tab and the phone paired with the host, 16 kHz mono.
-- A toolbar toggle that appears only on the device whose Bluetooth address matches the connected hands-free link.
+- A toolbar toggle that appears only on the device whose Bluetooth address matches the connected hands-free link, and a mute button beside it.
 - Linux hosts with PipeWire 1.4 or newer.
 
 Out, for the first version:
 
-- Everything in section 8 (call control, caller display, mute, and the rest).
+- Everything in section 8 (call control, caller display, and the rest).
+- Access protection of its own (decision 3).
 - Opus on the wire, WebRTC, several talkers at once.
 - The container image (it cannot reach the host's Bluetooth or PipeWire without extra mounts).
 - Acting as a microphone for apps that record outside a call; Android does not route those to a headset.
@@ -77,7 +78,7 @@ New module `src/server/callaudio/`, registered next to the adb module through `A
 
 - `pipewire.ts` is the binding from 3.1; `session.ts` owns its lifetime, reconnects with backoff when the PipeWire daemon goes away, and exposes frames and state.
 - `routes.ts` adds `/ws/call-audio` and a `callAudio` field to `GET /api/config`.
-- Access: the feature is off unless switched on by an environment variable, and it refuses to switch on while no password is set. The endpoint then needs a logged-in session and passes the same token, Origin and Host checks as every other WebSocket. With the feature off, the endpoint answers 404 and the page shows no toggle.
+- Access: the feature is off unless switched on with `CALL_AUDIO=1`; off, the endpoint does not exist and the page shows no toggle. On, the endpoint is gated like every other WebSocket (token, Origin and Host checks, and a session when a password is set). It has no protection of its own yet: on a server without a password, anyone who can open the page can listen to and talk into a call.
 - The server pairs a device with the link by Bluetooth address: the node names carry the phone's address, and `settings get secure bluetooth_address` over adb returned it on the test phone. If a device does not report its address, the toggle is offered on no device and Settings says why.
 - One talker: the first socket to send microphone frames holds the microphone until it closes; other sockets on the same device can listen.
 
@@ -108,9 +109,9 @@ A new endpoint, not a new channel on `/ws/stream`, because the Bluetooth link be
 
 1. **`bun:ffi` is allowed.** `DESIGN_DECISIONS.md` D3 says "no native addons, ever" and rules out `.node` binaries; that stays. The exception to record: FFI is allowed in `src/server/callaudio/pipewire.ts` only, only against a library already on the host, and the feature must degrade to "not available" without it. Bun's documentation says of it: "bun:ffi is experimental, with known bugs and limitations. Do not rely on it in production."
 2. **One process.** The binding runs inside the server (3.1), with the fallbacks named there if milestone 1 fails.
-3. **No anonymous access.** Off by default, impossible to enable without a password, login required (3.2). The reference deployment runs without a password, so it needs one before it can use the feature.
+3. **Access protection is deferred.** The feature is opt-in (`CALL_AUDIO=1`) and then as open as the rest of the server (3.2). Requiring a password for it is a later step.
 4. **Minimum PipeWire 1.4.** Debian 13 ships 1.4.2; other distributions are unchecked. Older versions are refused with a message.
-5. **First version is audio only**, with call control left to the mirrored screen. Section 8 lists what could follow.
+5. **First version is audio plus a mute button**, with call control left to the mirrored screen. Section 8 lists what could follow.
 
 ## 5. Milestones
 
@@ -120,8 +121,8 @@ Each ends with something that can be checked; later ones do not start until the 
 |---|---|---|
 | 0 | Record the decisions above in `DESIGN_DECISIONS.md` and `ARCHITECTURE.md`. | Reviewed and merged into this branch. |
 | 1 | The binding on a desktop, no Bluetooth: format parameter built by hand, capture and playback streams, timer-driven loop pump. | A tone played into a PipeWire loopback comes back bit-identical; 10 minutes with zero dropouts while the same process relays a video stream and a 100 MB file transfer; 200 open/close cycles without a crash; unit tests for the format bytes. This is the go/no-go for FFI in one process. |
-| 2 | Server endpoint, protocol types, access rules, `callAudio` in `/api/config`, device matching. | A scripted client exchanges audio through the loopback; restarting the PipeWire daemon mid-stream is survived and reported; the endpoint is refused without a password and without a session. |
-| 3 | Browser: toggle, capture worklet, playback, status. | Round trip in headless Chromium with a fake microphone; the same by hand in Firefox. |
+| 2 | Server endpoint, protocol types, `callAudio` in `/api/config`, device matching. | A scripted client exchanges audio through the loopback; restarting the PipeWire daemon mid-stream is survived and reported; the endpoint is absent without `CALL_AUDIO=1`. |
+| 3 | Browser: toggle, mute, capture worklet, playback, status. | Round trip in headless Chromium with a fake microphone; the same by hand in Firefox. |
 | 4 | Real host: PipeWire under the service user, shipped WirePlumber config, real calls. | A call with the test signal verified by the phone-side tap used in the spike; reboot recovery; measured delay; the start/stop click understood. Needs a second phone for calls longer than a voicemail prompt. |
 | 5 | README and architecture docs, an optional smoke step that is skipped when the feature is unavailable, release notes. | `bun run check`, build, smoke on the emulator unchanged; CI green. |
 
@@ -135,7 +136,7 @@ CI can cover milestones 1 and 2 if the workflow installs PipeWire and runs it wi
 | Audio gaps when the server's thread is busy | Measured in milestone 1 under video and file-transfer load; same fallbacks. |
 | Struct offsets typed by hand | One file, covered by a loopback self-test when the feature is enabled; refuse unknown PipeWire versions unless overridden. |
 | Echo when using loudspeakers | Browser echo cancellation requested; verified in milestone 3; headphones documented as the fallback. |
-| Privacy | Decision 3; microphone only on click; visible live indicator; one talker. |
+| Privacy | Opt-in on the server; microphone only on click; visible live indicator; mute; one talker. No password requirement yet (decision 3). |
 | Firefox | The whole app is untested there; milestone 3 includes it. |
 | Calls are silently routed to the host | While the link is up the phone sends every call to it. The setup guide must say so, and Settings must show the link state. |
 
@@ -149,7 +150,7 @@ None of this is tested or designed; it is the list "audio only" leaves out.
 
 | Addition | What it needs |
 |---|---|
-| Mute button | Browser only: stop sending microphone frames. Small enough to pull into the first version. |
+| A password requirement for call audio | Refuse to enable the feature while no password is set. |
 | Answer, reject, hang up, dial, keypad tones | The hands-free link carries these commands. PipeWire 1.4 exposes them on a D-Bus telephony interface, so the server needs a D-Bus client. |
 | Incoming-call banner with the caller's number, call state (ringing, active, held) | The same D-Bus interface, plus a status channel to every open page, not only the one with the toggle on. |
 | Phone signal and battery in the page | Reported over the same link; adb already gives battery. |

@@ -110,7 +110,7 @@ Every response carries a Content-Security-Policy: scripts, styles, connections a
 
 ## 5. Project rules (enforced; CI is `bun run check`)
 
-- Bun ≥ 1.4.2 only. **No native addons, ever.** Nothing with a `.node` binary may be added.
+- Bun ≥ 1.4.2 only. **No native addons, ever.** Nothing with a `.node` binary may be added. `bun:ffi` is allowed in `src/server/callaudio/pipewire.ts` and nowhere else (DESIGN_DECISIONS D3).
 - TypeScript strict + `noUncheckedIndexedAccess`; no `any`; no non-null `!` in `src/` (use guards or `?? 0`); tests may use `!` on fixtures.
 - Public types are named and exported from the owning module — never `ReturnType<typeof fn>`.
 - Static string lookup tables are `Record<K, V>`; `Set`/`Map` only for dynamic membership.
