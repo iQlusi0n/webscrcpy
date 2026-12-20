@@ -8,6 +8,7 @@ import pkg from "../../package.json" with { type: "json" };
 import { registerAdb } from "./adb/index.ts";
 import type { AdbHandle, AppServices } from "./app.ts";
 import { AuthService } from "./auth/index.ts";
+import { registerCallAudio } from "./callaudio/index.ts";
 import { loadConfig } from "./config.ts";
 import { backupDatabase, createStores, DB_BACKUP_FILE_NAME, DB_FILE_NAME, openDatabase } from "./db/index.ts";
 import { Router } from "./http.ts";
@@ -83,6 +84,7 @@ async function main(): Promise<void> {
   const adbStatus = adb.status();
   if (adbStatus.ok) mainLog.info(`adb ${adbStatus.version ?? ""} at ${adbStatus.path ?? "(server)"}`.trim());
   else mainLog.error(`adb unavailable: ${adbStatus.message ?? "unknown reason"}`);
+  registerCallAudio(router, services);
 
   stores.sessions.deleteExpired(Date.now());
   const server = router.listen(config.port);

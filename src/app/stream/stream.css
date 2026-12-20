@@ -82,6 +82,12 @@
   color: var(--accent-fg, #fff);
 }
 
+/* the microphone is open and a call hears it */
+.stream-toolbar-button.stream-toolbar-live {
+  background: var(--error, #d64545);
+  color: #fff;
+}
+
 .stream-video {
   --stream-fit-height: min(
     var(--stream-max-height, 100vh),

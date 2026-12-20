@@ -5,7 +5,14 @@ import { LOCKOUT_MAX_FAILS } from "../../src/server/auth/lockout.ts";
 import { SESSION_COOKIE } from "../../src/server/auth/session.ts";
 import { createStores, openDatabase } from "../../src/server/db/index.ts";
 
-const baseConfig: AppConfig = { port: 8000, dataRoot: "/tmp", docker: false, allowedHosts: [], frameAncestors: [] };
+const baseConfig: AppConfig = {
+  port: 8000,
+  dataRoot: "/tmp",
+  docker: false,
+  allowedHosts: [],
+  frameAncestors: [],
+  callAudio: false,
+};
 const reqWith = (token?: string): Request =>
   new Request("http://localhost/", { headers: token ? { cookie: `${SESSION_COOKIE}=${token}` } : {} });
 

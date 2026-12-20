@@ -58,6 +58,7 @@ export class StreamModal extends Modal {
         this.fail(err);
       },
       ...(this.device.kind ? { deviceKind: this.device.kind } : {}),
+      ...(this.device.bluetoothAddress ? { bluetoothAddress: this.device.bluetoothAddress } : {}),
     };
     const handle = startStream(opts);
     this.handle = handle;

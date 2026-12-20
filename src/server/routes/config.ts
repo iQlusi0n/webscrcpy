@@ -22,6 +22,7 @@ export function registerConfigRoutes(router: Router, deps: ConfigRouteDeps): voi
       adb: deps.adbStatus(),
       auth: { mode: ctx.principal.mode, loggedIn: ctx.principal.loggedIn, fromEnv: deps.auth.fromEnv },
       callerIsLocal: ctx.isLoopback,
+      callAudio: { enabled: deps.config.callAudio },
     };
     return jsonResponse(body, 200, { "Cache-Control": "no-store" });
   });

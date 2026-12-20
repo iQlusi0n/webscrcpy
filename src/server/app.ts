@@ -87,6 +87,8 @@ export interface AppConfig {
   adbServer?: string;
   /** override for the bundled scrcpy-server, unverified */
   scrcpyServerPath?: string;
+  /** CALL_AUDIO=1: act as the microphone and earpiece of the host's Bluetooth hands-free link */
+  callAudio: boolean;
 }
 
 export interface AppServices {

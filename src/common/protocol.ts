@@ -9,6 +9,7 @@
  *   /ws/shell?serial=…               binary frames = raw pty bytes; text frames = ShellClientMessage
  *   /ws/files?serial=…               JSON text frames (FilesRequest/FilesResponse) + binary frames for data
  *   /ws/probe?serial=…               one JSON text frame (ProbeResult) then close
+ *   /ws/call-audio                   CallAudioStatus text frames; binary frames carry call audio both ways
  */
 
 import type { AudioCodec, AudioSource, VideoCodec } from "./scrcpy.ts";
@@ -99,6 +100,11 @@ export interface DeviceDescriptor {
   screen: ScreenState;
   /** resolved for the requesting user */
   label?: string;
+  /**
+   * The device's own Bluetooth address ("AA:BB:CC:DD:EE:FF"), compared with CallAudioStatus.link.
+   * Present only when the server offers call audio and the device tells its address.
+   */
+  bluetoothAddress?: string;
 }
 
 export type DeviceListMessage =
@@ -170,3 +176,46 @@ export const FILES_BINARY_PREFIX = 4;
 export const FILES_CHUNK_SIZE = 64 * 1024;
 /** Upload flow-control window: bytes sent but not yet acknowledged by a `progress` message. */
 export const FILES_PUSH_WINDOW = 4 * 1024 * 1024;
+
+// ---------------------------------------------------------------- call audio
+
+/**
+ * /ws/call-audio exists only when the server runs with CALL_AUDIO=1 (ConfigResponse.callAudio).
+ * The host is the phone's Bluetooth hands-free headset and this socket is the headset's
+ * microphone and earpiece. It belongs to the host's link, not to a device stream. Which phone
+ * the link belongs to is often known only while a call's audio is up (`link`), so the page
+ * offers call audio on every device that has a `bluetoothAddress`, except while `link` names
+ * another one.
+ *
+ * Every socket gets a CallAudioStatus on open and on every change. Audio flows only between
+ * `join` and `leave`: the far end arrives as binary frames, and the binary frames this socket
+ * sends are the microphone. One socket talks at a time: the first joined socket to send a
+ * frame holds the microphone until it leaves or closes, and frames from the others are dropped.
+ * Sending nothing is how to mute; the call hears silence meanwhile.
+ *
+ * A binary frame is one CallAudioFrame byte, then mono S16LE at CALL_AUDIO_RATE.
+ */
+export const CALL_AUDIO_RATE = 16000;
+/** The microphone is sent in frames of this many samples (20 ms). The far end comes as it arrives. */
+export const CALL_AUDIO_FRAME_SAMPLES = 320;
+/** The server drops a microphone frame longer than this many samples. */
+export const CALL_AUDIO_MAX_FRAME_SAMPLES = 1920;
+export const CallAudioFrame = { PCM: 0 } as const;
+
+export interface CallAudioStatus {
+  type: "status";
+  /** false while the host's audio service cannot be used; `message` says why */
+  available: boolean;
+  message?: string;
+  /**
+   * Bluetooth address of the phone on the hands-free link, or null while the host's audio service
+   * shows none: a phone that negotiates the call's codec appears there only once a call's audio is up.
+   */
+  link: string | null;
+  /** the link is carrying a call's audio right now */
+  call: boolean;
+  /** who holds the microphone: nobody, this socket, or another one */
+  microphone: "free" | "yours" | "taken";
+}
+
+export type CallAudioClientMessage = { type: "join" } | { type: "leave" };

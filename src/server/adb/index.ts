@@ -16,7 +16,7 @@ export const registerAdb: RegisterAdb = async (router, services) => {
       log.error(status.message ?? "adb unavailable");
       return { status: () => status, hasDevice: () => false };
     }
-    const tracker = new DeviceTracker(service, services.log("devices"));
+    const tracker = new DeviceTracker(service, services.log("devices"), services.config.callAudio);
     await tracker.start();
     registerDevicesWs(router, tracker, services);
     registerStream(router, service, services);

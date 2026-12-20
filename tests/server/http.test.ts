@@ -9,7 +9,14 @@ import { jsonResponse, Router, SocketRegistry } from "../../src/server/http.ts";
 import { SecurityPolicy, TOKEN_COOKIE } from "../../src/server/security.ts";
 import { StaticFiles } from "../../src/server/static.ts";
 
-const baseConfig: AppConfig = { port: 8000, dataRoot: "/tmp", docker: false, allowedHosts: [], frameAncestors: [] };
+const baseConfig: AppConfig = {
+  port: 8000,
+  dataRoot: "/tmp",
+  docker: false,
+  allowedHosts: [],
+  frameAncestors: [],
+  callAudio: false,
+};
 const silent = { info() {}, warn() {}, error() {}, debug() {} };
 const fakeServer = {
   requestIP: () => ({ address: "127.0.0.1", port: 1, family: "IPv4" }),

@@ -7,7 +7,12 @@ import {
 } from "../../src/server/adb/probe.ts";
 import { isConnectedReply, isSleepWakeAction, parseScreenStateOutput } from "../../src/server/adb/routes.ts";
 import { describeForUser } from "../../src/server/adb/service.ts";
-import { classifyKind, parseDeviceDetails, parseScreenState } from "../../src/server/adb/tracker.ts";
+import {
+  classifyKind,
+  type DeviceDetails,
+  parseDeviceDetails,
+  parseScreenState,
+} from "../../src/server/adb/tracker.ts";
 
 describe("wm parsers", () => {
   test("size and density, physical or override", () => {
@@ -108,13 +113,20 @@ describe("device details", () => {
       "::",
       "Physical density: 420",
     ].join("\n");
-    expect(parseDeviceDetails(out)).toEqual({
+    const details: DeviceDetails = {
       manufacturer: "Google",
       model: "Pixel 8",
       androidVersion: "14",
       sdk: 34,
       kind: "phone",
+    };
+    expect(parseDeviceDetails(out)).toEqual(details);
+    expect(parseDeviceDetails(`${out}\n::\ne8:d5:2b:3d:ea:9a\n`)).toEqual({
+      ...details,
+      bluetoothAddress: "E8:D5:2B:3D:EA:9A",
     });
+    // what a device without the setting answers
+    expect(parseDeviceDetails(`${out}\n::\nnull\n`)).toEqual(details);
   });
 
   test("screen state parsers", () => {

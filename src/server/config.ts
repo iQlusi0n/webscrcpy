@@ -106,5 +106,6 @@ export function loadConfig(env: Env = process.env): AppConfig {
     adbPath: nonEmpty(env.ADB_PATH),
     adbServer: nonEmpty(env.ADB_SERVER),
     scrcpyServerPath: nonEmpty(env.SCRCPY_SERVER_PATH),
+    callAudio: nonEmpty(env.CALL_AUDIO) === "1",
   };
 }

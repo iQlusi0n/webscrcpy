@@ -8,3 +8,4 @@ import "../../dist/public/index.js" with { type: "file" };
 import "../../dist/public/index.css" with { type: "file" };
 import "../../dist/public/favicon.svg" with { type: "file" };
 import "../../dist/public/audio-worklet.js" with { type: "file" };
+import "../../dist/public/callAudioWorklet.js" with { type: "file" };

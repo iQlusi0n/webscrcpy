@@ -27,7 +27,9 @@ const DETAILS_COMMAND = [
   "pm has-feature android.software.leanback 2>/dev/null",
   "wm size",
   "wm density",
+  "settings get secure bluetooth_address 2>/dev/null",
 ].join(`; echo '${SEPARATOR}'; `);
+const BLUETOOTH_ADDRESS = /^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/;
 
 export type DeviceListener = (message: DeviceListMessage) => void;
 
@@ -37,13 +39,23 @@ export interface DeviceDetails {
   androidVersion?: string;
   sdk?: number;
   kind: DeviceKind;
+  bluetoothAddress?: string;
 }
 
 /** Pure: parse the combined output of DETAILS_COMMAND. */
 export function parseDeviceDetails(output: string): DeviceDetails {
   const parts = output.split(SEPARATOR).map((part) => part.trim());
-  const [manufacturer, model, release, sdkText, characteristics = "", leanback = "", sizeOut = "", densityOut = ""] =
-    parts;
+  const [
+    manufacturer,
+    model,
+    release,
+    sdkText,
+    characteristics = "",
+    leanback = "",
+    sizeOut = "",
+    densityOut = "",
+    bluetooth = "",
+  ] = parts;
   const sdk = Number.parseInt(sdkText ?? "", 10);
   const details: DeviceDetails = { kind: classifyKind(characteristics, leanback, sizeOut, densityOut) };
   // AOSP and emulator builds report the literal placeholder "unknown"
@@ -51,6 +63,8 @@ export function parseDeviceDetails(output: string): DeviceDetails {
   if (model) details.model = model;
   if (release) details.androidVersion = release;
   if (Number.isFinite(sdk) && sdk > 0) details.sdk = sdk;
+  // "null" where the setting is not kept (emulators), an error line where it may not be read
+  if (BLUETOOTH_ADDRESS.test(bluetooth.toUpperCase())) details.bluetoothAddress = bluetooth.toUpperCase();
   return details;
 }
 
@@ -84,6 +98,8 @@ export class DeviceTracker {
   constructor(
     private readonly service: AdbService,
     private readonly log: Logger,
+    /** whether descriptors carry `bluetoothAddress` (only while the server offers call audio) */
+    private readonly reportBluetooth = false,
   ) {}
 
   async start(): Promise<void> {
@@ -172,6 +188,7 @@ export class DeviceTracker {
           const adb = await this.service.getAdb(serial);
           const output = await adb.subprocess.noneProtocol.spawnWaitText(DETAILS_COMMAND);
           const details = parseDeviceDetails(output);
+          if (!this.reportBluetooth) delete details.bluetoothAddress;
           const target = this.devices.get(serial);
           if (!target) return;
           Object.assign(target, details);

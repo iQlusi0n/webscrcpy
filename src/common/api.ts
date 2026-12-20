@@ -29,6 +29,8 @@ export interface ConfigResponse {
   };
   /** request arrived from 127.0.0.1/::1 */
   callerIsLocal: boolean;
+  /** whether /ws/call-audio exists (CALL_AUDIO=1) */
+  callAudio: { enabled: boolean };
 }
 
 /** POST /api/auth/login {password} → 200 {ok:true} | 401 {ok:false, reason} */

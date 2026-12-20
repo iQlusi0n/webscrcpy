@@ -2,6 +2,7 @@
  * Vertical toolbar: device keys (keycode down on pointerdown, up on pointerup), screenshot,
  * toggles (aria-pressed) and one-shot actions. Inline SVG icons, no dependencies.
  */
+import type { CallAudioView } from "./callAudio.ts";
 import { AndroidKey } from "./input/keycodes.ts";
 
 export type ToggleName = "keyboard" | "uhid" | "stats" | "dpad";
@@ -15,6 +16,9 @@ export interface ToolbarCallbacks {
   rotate(): void;
   expandNotifications(): void;
   toggle(name: ToggleName, enabled: boolean): void;
+  /** Asked for, not done: the buttons follow `setCallAudio`, since switching on can fail or take a prompt. */
+  callAudio(on: boolean): void;
+  callMute(muted: boolean): void;
 }
 
 export type ToolbarToggles = Record<ToggleName, boolean>;
@@ -41,6 +45,10 @@ const ICONS: Record<string, string> = {
   rotate:
     '<rect x="4" y="4" width="10" height="16" rx="2"/><path d="M17 8a4 4 0 0 1 4 4v4"/><path d="M19 14l2 2 2-2"/>',
   notifications: '<path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 21h4"/>',
+  callAudio:
+    '<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2" y="14" width="5" height="6" rx="1.5"/><rect x="17" y="14" width="5" height="6" rx="1.5"/><path d="M19.5 20c0 1.2-2 2-5.5 2"/>',
+  callMute:
+    '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/><path d="M3 3l18 18"/>',
 };
 
 function icon(name: string): string {
@@ -50,11 +58,17 @@ function icon(name: string): string {
 /** Lines (columns beside a portrait picture, rows above a landscape one) the toolbar may use. */
 const LINE_OPTIONS: readonly number[] = [1, 2, 4];
 
+const CALL_AUDIO_TITLE = "Call audio: use this computer's microphone and speakers for the phone's calls";
+const CALL_MUTE_TITLE = "Mute your microphone in the call";
+
 export type ToolbarOrientation = "vertical" | "horizontal";
 
 export class Toolbar {
   readonly element: HTMLElement;
   private readonly toggles: Record<ToggleName, HTMLButtonElement>;
+  private readonly callGroup: HTMLElement;
+  private readonly callButton: HTMLButtonElement;
+  private readonly muteButton: HTMLButtonElement;
   private readonly resizeObserver: ResizeObserver;
   private reflowFrame = 0;
 
@@ -101,6 +115,31 @@ export class Toolbar {
       stats: this.toggleButton("Show stats", "stats", "stats", initial.stats),
     };
     toggles.append(this.toggles.keyboard, this.toggles.uhid, this.toggles.dpad, this.toggles.stats);
+
+    // shown only where the host can carry the device's calls (setCallAudio)
+    this.callGroup = this.group();
+    this.callGroup.hidden = true;
+    this.callButton = this.actionButton(CALL_AUDIO_TITLE, "callAudio", () =>
+      cb.callAudio(this.callButton.getAttribute("aria-pressed") !== "true"),
+    );
+    this.muteButton = this.actionButton(CALL_MUTE_TITLE, "callMute", () =>
+      cb.callMute(this.muteButton.getAttribute("aria-pressed") !== "true"),
+    );
+    this.callButton.setAttribute("aria-pressed", "false");
+    this.muteButton.setAttribute("aria-pressed", "false");
+    this.muteButton.hidden = true;
+    this.callGroup.append(this.callButton, this.muteButton);
+  }
+
+  setCallAudio(view: CallAudioView): void {
+    const layoutChanged = this.callGroup.hidden === view.offered || this.muteButton.hidden === view.on;
+    this.callGroup.hidden = !view.offered;
+    this.callButton.setAttribute("aria-pressed", view.on ? "true" : "false");
+    this.callButton.classList.toggle("stream-toolbar-live", view.live);
+    this.callButton.title = view.note ? `${CALL_AUDIO_TITLE} (${view.note})` : CALL_AUDIO_TITLE;
+    this.muteButton.hidden = !view.on;
+    this.muteButton.setAttribute("aria-pressed", view.muted ? "true" : "false");
+    if (layoutChanged) this.reflow();
   }
 
   /** Beside a portrait picture (vertical) or along the top of a landscape one (horizontal). */

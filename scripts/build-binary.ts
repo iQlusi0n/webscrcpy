@@ -24,6 +24,8 @@ const command = [
   "--asset-naming=[name].[ext]",
   ...(values.target ? [`--target=${values.target}`] : []),
   "src/server/index.ts",
+  // a second entry point: workerGraph.ts starts it as a worker thread, by this file's name
+  "src/server/callaudio/graphWorker.ts",
   "--outfile",
   values.outfile,
 ];

@@ -4,7 +4,7 @@
  * stream framing (with the browser's own config/Annex-B parsers run on real encoder output),
  * control injection (app start, keys, multi-touch, tap, clipboard ack, rotation), teardown on the
  * device, concurrent and aborted sessions, audio, every codec the device offers, the pty shell,
- * the file channel and power control.
+ * the file channel, power control and, where the server offers it, call audio.
  *
  *   bun run smoke [--url http://127.0.0.1:8000] [--serial S] [--password P]
  *                 [--codecs h264,h265] [--skip rotate,power]
@@ -15,6 +15,7 @@
 import { randomBytes } from "node:crypto";
 import type { ConfigResponse, DeleteFilesResponse, LoginResponse, ScreenStateResponse } from "@common/api.ts";
 import {
+  type CallAudioStatus,
   ChannelId,
   type DeviceDescriptor,
   type DeviceListMessage,
@@ -863,6 +864,37 @@ async function main(): Promise<void> {
     });
     if (asleep.awake || !awake.awake) throw new Error(`sleep → awake=${asleep.awake}, wake → awake=${awake.awake}`);
     return `was awake=${state.awake} locked=${state.locked}; sleep and wake both took effect`;
+  });
+
+  await step("callaudio", args.skip, async () => {
+    const config = await client.request<ConfigResponse>("GET", "/api/config");
+    if (!config.callAudio.enabled) throw new SkipStep("the server runs without CALL_AUDIO=1");
+    type CallEvent = { kind: "status"; status: CallAudioStatus } | { kind: "ear"; bytes: number };
+    type StatusEvent = Extract<CallEvent, { kind: "status" }>;
+    const log = new EventLog<CallEvent>();
+    const ws = await client.socket("/ws/call-audio", {});
+    ws.addEventListener("close", (e) => log.emit({ kind: "close", code: e.code, reason: e.reason }));
+    ws.addEventListener("message", (e) => {
+      if (typeof e.data === "string") log.emit({ kind: "status", status: JSON.parse(e.data) as CallAudioStatus });
+      else if (e.data instanceof ArrayBuffer) log.emit({ kind: "ear", bytes: e.data.byteLength });
+    });
+    try {
+      const { status } = await log.until(
+        "the call audio status",
+        3000,
+        (e): e is StatusEvent => e.kind === "status",
+        0,
+      );
+      if (!status.available) throw new Error(`enabled but not available: ${status.message}`);
+      if (!status.call) return "available; no call is up";
+      // a call is up: its far end must reach a socket that joins
+      ws.send(JSON.stringify({ type: "join" }));
+      await log.until("far-end audio", 3000, (e): e is Extract<CallEvent, { kind: "ear" }> => e.kind === "ear");
+      const mine = status.link === need(device, "device").bluetoothAddress;
+      return `the far end of ${mine ? "this device's" : "another phone's"} call is arriving`;
+    } finally {
+      ws.close();
+    }
   });
 
   admin?.ws.close();

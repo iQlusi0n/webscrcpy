@@ -12,6 +12,8 @@ export interface StreamOptions {
   deviceKind?: DeviceKind;
   /** seeds the D-pad/Touch default; default: touch unless deviceKind === 'tv' */
   dpadMode?: boolean;
+  /** DeviceDescriptor.bluetoothAddress: given, the view offers call audio unless the host's link is another phone's */
+  bluetoothAddress?: string;
   onConnect?(meta: StreamMetadata): void;
   /** normal end: stop() or server close 1000/1001/1005 */
   onDisconnect?(reason?: string): void;

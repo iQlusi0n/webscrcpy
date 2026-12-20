@@ -8,6 +8,7 @@ import type { ProbeResult, StreamMetadata } from "@common/protocol.ts";
 import { KeyAction, type VideoCodec } from "@common/scrcpy.ts";
 import { isSerial, VIDEO_CODECS } from "@common/validate.ts";
 import { AudioPlayer } from "./audio.ts";
+import { CallAudio } from "./callAudio.ts";
 import { FALLBACK_CODEC, probeDecodeSupport, selectCodec } from "./codec.ts";
 import { expandNotificationPanel, injectKeycode, resetVideo, rotateDevice } from "./control.ts";
 import { buildStreamUrl, Demuxer, type StreamEnd } from "./demuxer.ts";
@@ -110,6 +111,7 @@ class StreamSession implements StreamHandle {
   private readonly uhid: UhidInput;
   private readonly clipboard: ClipboardSync;
   private readonly dropPush: DropPush;
+  private readonly callAudio: CallAudio | null;
 
   private demuxer: Demuxer | null = null;
   private url: string | null = null;
@@ -173,6 +175,8 @@ class StreamSession implements StreamHandle {
         rotate: () => this.send(rotateDevice()),
         expandNotifications: () => this.send(expandNotificationPanel()),
         toggle: (name, enabled) => this.onToggle(name, enabled),
+        callAudio: (on) => void this.callAudio?.setOn(on),
+        callMute: (muted) => this.callAudio?.setMuted(muted),
       },
     );
     this.root.append(this.toolbar.element, this.videoArea);
@@ -202,6 +206,9 @@ class StreamSession implements StreamHandle {
     this.uhid = new UhidInput(send, this.canvas, () => this.isConnected);
     this.clipboard = new ClipboardSync(send, this.videoArea);
     this.dropPush = new DropPush(this.serial, this.videoArea);
+    this.callAudio = opts.bluetoothAddress
+      ? new CallAudio(opts.bluetoothAddress, (view) => this.toolbar.setCallAudio(view))
+      : null;
     this.canvas.addEventListener("pointerdown", () => this.videoArea.focus({ preventScroll: true }));
     this.applyInputMode();
 
@@ -368,6 +375,7 @@ class StreamSession implements StreamHandle {
     this.uhid.destroy();
     this.clipboard.destroy();
     this.dropPush.destroy();
+    this.callAudio?.stop();
     this.video.stop();
   }
 
