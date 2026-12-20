@@ -65,6 +65,7 @@ bun run smoke --url http://127.0.0.1:8000   # device-path check: needs the serve
 | `DEBUG` | — | `1` enables debug-level log lines |
 | `SCRCPY_SERVER_PATH` | bundled 5.0 | override the pushed `scrcpy-server` jar (must be the same scrcpy version; unverified) |
 | `AUTH_PASSWORD` | — | sets the single login password (not changeable in the UI while set). Omit to set one in Settings, or to run without login behind an authenticating proxy. |
+| `CALL_AUDIO` | — | `1` turns on call audio (see below); needs PipeWire on the host |
 
 `config.json` (`DATA_ROOT`) carries the same `port`, `allowedHosts`, `frameAncestors`. Env wins over file.
 
@@ -109,9 +110,25 @@ docker run -d -p 127.0.0.1:8000:8000 -v wsdata:/data --device /dev/bus/usb ghcr.
 
 USB-first, so the container needs a path to the phone. `docker-compose.yml` shows both: the host runs the adb daemon (`adb -a nodaemon server`) and the container uses `ADB_SERVER=host.docker.internal:5037` (preferred — udev rules stay on the host), or pass `/dev/bus/usb` through and let the in-image `adb` own the device. Everything mutable is on the `/data` volume.
 
+## Call audio (optional)
+
+Talk and listen to the phone's calls from the browser. The host becomes the phone's Bluetooth hands-free headset, and a stream's toolbar gets a call-audio button and a mute button. You still dial, answer and hang up on the mirrored screen. Needs a Linux host with a Bluetooth adapter and PipeWire 1.4 or newer; the container image cannot do it.
+
+1. `sudo apt install pipewire wireplumber libspa-0.2-bluetooth`, then pair the phone with the host once (`bluetoothctl`: `scan on`, `pair`, `trust`).
+2. Copy `contrib/wireplumber/50-webscrcpy-handsfree.conf` to `~/.config/wireplumber/wireplumber.conf.d/` of the user the server runs as and restart WirePlumber. A server under the system unit needs a PipeWire session for its user as well: `contrib/systemd/call-audio.conf` lists the steps.
+3. Start the server with `CALL_AUDIO=1`.
+
+What to know before switching it on:
+
+- **The phone sends every call to the host** while the two are connected over Bluetooth, whether or not a browser is listening. To take a call on the phone itself, pick another audio route on its call screen.
+- The WirePlumber file is not optional. Without its last rule the host plays the far end on its own output and feeds its own input into the call, and a host without a sound card sends the caller's voice straight back to them.
+- Call audio has no protection of its own yet: whoever can open the page can hear and speak in a call. Set a password.
+- One browser talks at a time; others can listen. The button shows red while your microphone is in a call.
+- Sound takes about a third of a second to get from the browser into the call (measured from a laptop on Wi-Fi to the phone's side of the call). With loudspeakers the browser's echo cancellation has to keep the caller from hearing themselves, which was not tried; use a headset if they do.
+
 ## Features
 
-Device list (live via `track-devices`) · stream with H.264/H.265/AV1/VP8/VP9 + Opus/AAC/FLAC/PCM · touch, scroll, keyboard, text, UHID keyboard+mouse (pointer lock), D-pad mode for TVs · clipboard both ways · screenshot · stats overlay · per-device stream settings · interactive shell (`shell,v2,pty`) · file browser (list/upload/download/delete over `sync:`) · sleep/wake · labels · users, roles, sign-in · dark/light theme.
+Device list (live via `track-devices`) · stream with H.264/H.265/AV1/VP8/VP9 + Opus/AAC/FLAC/PCM · touch, scroll, keyboard, text, UHID keyboard+mouse (pointer lock), D-pad mode for TVs · clipboard both ways · screenshot · stats overlay · per-device stream settings · interactive shell (`shell,v2,pty`) · file browser (list/upload/download/delete over `sync:`) · sleep/wake · labels · users, roles, sign-in · dark/light theme · call audio over the host's Bluetooth (optional).
 
 Not in v1: network scanning, QR pairing, in-app HTTPS, in-app updates, Windows.
 

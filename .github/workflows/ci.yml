@@ -37,6 +37,15 @@ jobs:
           fi
       - run: bun run check
       - run: bun run build
+      - name: The call-audio worker is in the binary
+        run: |
+          # No PipeWire on the runner: the worker has to load and say so. "audio worker failed"
+          # means the binary lost its second entry point (scripts/build-binary.ts).
+          data="$(mktemp -d)"
+          CALL_AUDIO=1 PORT=18080 DATA_ROOT="$data" timeout 5 ./dist/webscrcpy >"$data/server.log" 2>&1 || true
+          cat "$data/server.log"
+          grep -q '\[call-audio\]' "$data/server.log"
+          if grep -q 'audio worker failed' "$data/server.log"; then exit 1; fi
       - uses: actions/upload-artifact@v7
         with:
           name: webscrcpy-linux-x64

@@ -32,6 +32,12 @@ src/server/        Bun server
     files.ts           /ws/files: sync: list/stat/pull/push with id-prefixed binary frames
     routes.ts          /api/devices/* (connect, screen-state, sleep-wake, files/delete)
     ws.ts              close-with-reason (≤123 B), drain waiter, LiveSockets + shutdown hook
+  callaudio/         call audio over the host's Bluetooth hands-free link (registered only with CALL_AUDIO=1)
+    index.ts           /ws/call-audio: status to every socket, audio to those that joined
+    session.ts         finds the phone's two audio nodes, keeps streams on them during a call, one talker
+    graph.ts           the audio graph as the session needs it (interface), format bytes, playback queue
+    pipewire.ts        that interface on libpipewire through bun:ffi; the ONLY file that may import bun:ffi
+    graphWorker.ts     worker entry that runs pipewire.ts; workerGraph.ts is its proxy on the main thread
 src/app/           browser (vanilla TS, no framework)
   index.ts api.ts    bootstrap, theme first-paint, typed fetch wrapper
   filesClient.ts     /ws/files client pieces shared by the files modal and drop-push (upload ack window)
@@ -41,6 +47,8 @@ src/app/           browser (vanilla TS, no framework)
     codec.ts           WebCodecs probing, SPS/VPS/OBU parsing, avcC/hvcC/av1C, Annex-B→length-prefixed
     video.ts audio.ts  VideoDecoder/canvas with watchdog+recovery; AudioDecoder/worklet
     audioWorklet.ts    the worklet's source text; build-web.ts writes it out as /audio-worklet.js
+    callAudio.ts       /ws/call-audio client: microphone capture and far-end playback for the toolbar's call button
+    callAudioWorklet.ts callDsp.ts   its AudioWorklet module (bundled on its own) and the resampler and queue it uses
     control.ts         byte-exact encoders for every ControlMsg (tested against upstream vectors)
     input/             pointerState (pure), touch (DOM adapter), dpad, keyboard, text, uhid, clipboard
     toolbar.ts stats.ts dropPush.ts
@@ -51,6 +59,7 @@ scripts/           build; smoke-device.ts = `bun run smoke`, the device-path che
 .github/workflows/ ci.yml: check + build, then the smoke against an Android 14 emulator
 assets/scrcpy-server   v5.0 jar, SHA-256 verified against Genymobile's signed SHA256SUMS.txt
 contrib/systemd/   example units; Dockerfile + docker-compose.yml at root
+contrib/wireplumber/  the host configuration call audio needs
 ```
 
 ## 2. Slice contracts (change these deliberately)
@@ -102,9 +111,28 @@ Invariants worth knowing before touching this path:
 - Labels live in the database, not in the tracker: a change is re-announced to every open `/ws/devices` through `AppServices.onLabelChange`.
 - `registerAdb` hands the core an `AdbHandle`: `status()` is read per request, so `/api/config` follows adb going away and coming back (a `/ws/devices` opened meanwhile is told at once), and `hasDevice()` lets the settings and label routes refuse a serial that is neither attached nor stored already.
 
+Call audio (`src/server/callaudio/`, `docs/plans/call-audio.md` for how it got this way):
+
+```
+phone ⇄ Bluetooth hands-free ⇄ PipeWire + WirePlumber on the host: nodes bluez_input.<addr> (far end), bluez_output.<addr> (our microphone)
+   pipewire.ts (worker thread): one capture and one playback stream on those nodes, mono S16 16 kHz
+   ⇄ messages ⇄ session.ts (main thread) ⇄ /ws/call-audio ⇄ callAudio.ts ⇄ callAudioWorklet.ts ⇄ microphone and speakers
+```
+
+- PipeWire must be served within one graph cycle, about 10 ms; late by more, and that cycle's audio is lost. So the binding runs in a worker thread that does nothing else, and with a stream open it blocks inside `pw_loop_iterate` until the next cycle. On the main thread, or on a timer, every pause and every late timer was an audible gap (measured).
+- Both ends buffer against the main threads in between, which are not punctual: the server queues 80 ms of microphone before the worker plays it, the page 80 ms of far end. That, not the network, is most of the delay.
+- Every struct PipeWire keeps a pointer to is held in a field for as long as PipeWire has it. A struct only a closure "kept alive" was collected and PipeWire called through the freed memory.
+- The phone's nodes exist only while a call's audio is up, and for a phone that negotiates the codec that is also the first moment the graph shows the phone at all. `CallAudioStatus.link` is therefore usually null between calls, and the page offers call audio on any device that reports a Bluetooth address unless `link` names another one.
+- In the hands-free role the phone's nodes are streams, and WirePlumber links streams to the default devices: the far end to the output, the default input into the call. The shipped WirePlumber file switches that off for them; webscrcpy's own streams name their target and are still linked.
+- The streams stay open for the whole call and play silence when nobody talks: opening or closing one mid-call was audible to the far end.
+- A core error is the end of the connection only when it is `-EPIPE`; the daemon reports ordinary request errors on the same channel (one arrives whenever a node disappears under a stream).
+- A second entry point in a compiled binary lives under its path from the entry points' common directory. `workerGraph.ts` depends on that; CI starts the binary with `CALL_AUDIO=1` and fails if the worker did not load.
+
 ## 4. Security invariants
 
 Order on every request: `//` in path → 404 · Host allowlist → Origin==Host on `/api` + non-GET → `wsc_token` on `/api/*` (exempt: `GET /api/config`) and **all** WS upgrades → auth gate (`password` mode) → route. Cookies: `wsc_token` Strict, `wsc_sid` Lax; `Secure`/`Partitioned` only when the loopback peer says `X-Forwarded-Proto: https`. Any string bound for adb or device argv passes a `validate.ts` guard first — add a guard, don't add a call site that skips one. Sessionless sockets (mode `off`) are tracked and closed when a password is set. The session slides on HTTP requests **and** WebSocket upgrades; whichever moves the DB expiry re-issues `wsc_sid` on its own response (the 101 for an upgrade), because the next request inside the touch interval will not. Setting or changing the password revokes every session and signs the caller in again in the same response.
+
+`/ws/call-audio` is gated like every other socket and has nothing of its own: with no password set, whoever reaches the page can hear and speak in a call. Requiring a password for `CALL_AUDIO=1` is an open item in the plan.
 
 Every response carries a Content-Security-Policy: scripts, styles, connections and images from the server's own origin only (`script-src 'self'`, no inline script, no `eval`, no `blob:`), `object-src 'none'`, `base-uri 'none'`, and `frame-ancestors 'self'` plus the configured embedders. Two concessions, both needed: `style-src 'unsafe-inline'` because xterm writes a `<style>` element, and `data:`/`blob:` images. Anything new the page loads must come from `dist/public` (that is why the audio worklet is a file, not a blob URL); check the browser console for `securitypolicyviolation` after touching what the page loads.
 
@@ -124,7 +152,7 @@ Every response carries a Content-Security-Policy: scripts, styles, connections a
 
 **Verified by unit tests / compiled binary**: control-message encoders byte-exact vs scrcpy's `test_control_msg_serialize.c`; device-message reassembly; every HTTP security layer, auth mode transitions, lockout, socket revocation (4401), shutdown hooks + DB backup.
 
-**Verified on an Android 14 emulator** (AOSP x86_64, software encoders), in both reverse- and forward-tunnel mode, with `bun run smoke` (16 steps: probe, stream, control, multi-touch, rotation, keys, teardown, concurrent viewers, aborted setups, audio packets, all five video codecs, shell, files, power; CI runs it on every push) and by hand in headless Chromium: H.264/AV1/VP8/VP9 decode to the canvas, click and typed text reach the device, UHID keyboard typing and held-key replay across a refresh, shell modal, files modal (symlinked directories, upload, download, delete, 160 MiB upload with flat server memory), drop-push with its replace prompt (through a synthetic drop event), portrait/landscape layouts in four window sizes, session cookie re-issued on a WebSocket upgrade, reconnect after a server restart, SIGTERM with a live stream (`1001` to clients, reverse rule removed, no scrcpy process left).
+**Verified on an Android 14 emulator** (AOSP x86_64, software encoders), in both reverse- and forward-tunnel mode, with `bun run smoke` (17 steps: probe, stream, control, multi-touch, rotation, keys, teardown, concurrent viewers, aborted setups, audio packets, all five video codecs, shell, files, power, and call audio where the server offers it; CI runs it on every push) and by hand in headless Chromium: H.264/AV1/VP8/VP9 decode to the canvas, click and typed text reach the device, UHID keyboard typing and held-key replay across a refresh, shell modal, files modal (symlinked directories, upload, download, delete, 160 MiB upload with flat server memory), drop-push with its replace prompt (through a synthetic drop event), portrait/landscape layouts in four window sizes, session cookie re-issued on a WebSocket upgrade, reconnect after a server restart, SIGTERM with a live stream (`1001` to clients, reverse rule removed, no scrcpy process left).
 
 **Verified on a Pixel 8a** (Android 17, Tensor G3 hardware encoders) over USB from a Raspberry Pi 5 running the arm64 binary, through an SSH tunnel: the smoke in both tunnel modes (the sleep/wake step once, before it was made to skip PIN-locked devices), H.264/AV1/VP8/VP9 in Chromium at 60 fps with the server at about 2% of one Pi core, taps in both orientations, typing including fast non-Latin text, UHID keyboard and mouse with pointer lock, shell, drop-push, and 160 MiB transfers both ways (25–32 MiB/s, server memory under 100 MB).
 
@@ -132,7 +160,11 @@ Every response carries a Content-Security-Policy: scripts, styles, connections a
 
 **Failure modes exercised by hand** (emulator unless noted): the adb daemon killed under a running server (device list back in about 7 s); the device's transport reset with a stream, a shell and the files modal open; scrcpy-server killed and frozen; the server restarted under an open page and under an open login form; malformed, oversized and out-of-order requests on every HTTP route and WebSocket; uploads that are longer or shorter than announced, cancelled or cut off; browsing during an upload; 30 connect/disconnect cycles and a 10-minute stream with a shell and file listings alongside (server memory and descriptors flat); every video encoder, audio codec and audio source the Pixel 8a lists, sizes from 8 to 7680 px.
 
-**Still unverified**: Android below 14 and other vendors' builds; audible audio playback (Opus packets arrive, the worklet path was not listened to); a file dragged in from the OS; clipboard through real browser permission prompts; wireless `adb connect`.
+**Call audio, verified without Bluetooth** (a private PipeWire with a loopback standing in for the phone): a tone through the binding comes back bit-identical at the graph's rate; 200 stream and 50 connection open/close cycles; the PipeWire daemon killed and restarted under the server; in Chrome 159 and Firefox 162 with fake microphones, the page's microphone reaches the call's side and the far end reaches the browser's audio output, mute silences the first only. Ten minutes while the same server relayed a video stream and took 7 GB of uploads: 14 gaps of about 10 ms, at the same moments as in a path made of PipeWire's own tools on that graph, which ran without real-time priority.
+
+**Call audio, verified on real calls** (Raspberry Pi 5, Pixel 8a, calls to voicemail, the server under its systemd unit): a test signal sent as the microphone arrived complete in a tap of what the phone sends up the call, from a scripted client and from Chrome with a file as its microphone; muting removed it; the far end arrived without gaps; the path worked again after a reboot of the host; with the shipped WirePlumber file nothing but the microphone goes up the call (without its last rule the far end came back at full level). From a client sending a sound to the phone's tap delivering it: 270–340 ms, which includes the tap's own delay.
+
+**Still unverified**: Android below 14 and other vendors' builds; audible audio playback (Opus packets arrive, the worklet path was not listened to); a file dragged in from the OS; clipboard through real browser permission prompts; wireless `adb connect`. For call audio: a person talking and listening (every check used test signals), echo with loudspeakers, incoming calls, calls longer than a voicemail greeting, VoIP apps, the delay from the far end to the browser, hosts other than Debian 13, and Firefox beyond a headless run of the stream view and the call buttons.
 
 Run `bun run smoke --url http://127.0.0.1:8000` against a running server with a device attached after any change under `src/server/adb/` or `src/app/stream/`. It reuses the browser's own parsers on the server's real output, so it catches server/client disagreements unit tests cannot. Any emulator works: `sdkmanager "emulator" "platform-tools" "system-images;android-34;default;x86_64"`, `avdmanager create avd`, `emulator -no-window`.
 
