@@ -1,6 +1,6 @@
 # Plan: call audio
 
-**Status: draft for review. Nothing in this document is built.** Branch `feature/call-audio`.
+**Status: decisions in section 4 are made; nothing in this document is built.** Branch `feature/call-audio`.
 
 Use the browser's microphone and speakers for the phone's calls: the host becomes the phone's Bluetooth hands-free headset, and webscrcpy carries the call audio between that link and the page. Dialling and answering stay on the mirrored screen.
 
@@ -32,7 +32,7 @@ In:
 
 Out, for the first version:
 
-- Answer, hang-up and dial buttons (PipeWire 1.4 has a telephony D-Bus interface; a later step).
+- Everything in section 8 (call control, caller display, mute, and the rest).
 - Opus on the wire, WebRTC, several talkers at once.
 - The container image (it cannot reach the host's Bluetooth or PipeWire without extra mounts).
 - Acting as a microphone for apps that record outside a call; Android does not route those to a headset.
@@ -45,8 +45,8 @@ flowchart LR
     M[Mic capture worklet] --> W1[WebSocket /ws/call-audio]
     W1 --> P[Ring-buffer player worklet]
   end
-  subgraph "webscrcpy (one binary, two processes)"
-    S[Server: auth, routing, one-talker rule] <-->|pipe: PCM frames + status| H[Helper: bun:ffi + libpipewire]
+  subgraph "webscrcpy (one process)"
+    S[Server: auth, routing, one-talker rule] <-->|function calls: PCM frames + status| H[callaudio binding: bun:ffi + libpipewire]
   end
   subgraph Host
     PW[PipeWire + WirePlumber, hands-free role] <-->|Bluetooth| Phone
@@ -55,28 +55,29 @@ flowchart LR
   H <-->|two pw_stream objects| PW
 ```
 
-### 3.1 The helper process
+### 3.1 The PipeWire binding
 
-The same executable started as `webscrcpy --call-audio-helper`, the way `--healthcheck` already works. It is the only code that imports `bun:ffi`.
+One file, `src/server/callaudio/pipewire.ts`, inside the server process. It is the only code that imports `bun:ffi`.
 
-- It loads `libpipewire-0.3.so.0` from the host when the feature is first used. If the library, a required symbol or the daemon is missing, it says why and the feature reports "not available"; the rest of the server is unaffected.
+- It loads `libpipewire-0.3.so.0` from the host when the feature is enabled, never at start-up otherwise. If the library, a required symbol or the daemon is missing, it says why and the feature reports "not available"; the rest of the server is unaffected.
 - It watches PipeWire's registry for the hands-free link's two nodes, opens one capture and one playback stream on them when they appear, and closes them when they go.
-- It pumps PipeWire's loop from its own JavaScript thread. Stream callbacks run inside that pump, so no callback crosses a thread and Bun's experimental thread-safe callbacks are not used.
-- It talks to the server over stdin/stdout: length-prefixed PCM frames each way plus small JSON status lines.
+- It pumps PipeWire's loop from the server's JavaScript thread on a short timer (`pw_loop_iterate` with no wait). The streams are opened without the real-time flag, so their callbacks run inside that pump: no callback crosses a thread and Bun's experimental thread-safe callbacks are not used. This is what the desktop probe did.
+- The timer runs only while the hands-free link is up; an idle server does no extra work.
 
-Why a separate process when it could run inside the server:
+What one process costs, compared with a helper:
 
-- A wrong pointer in FFI code is a segfault. In a helper it ends one call's audio and the server restarts it; in-process it would drop every stream, shell and file transfer.
-- The helper's thread does nothing but audio, so the server's garbage collection and video relaying cannot delay it.
+- A wrong pointer in FFI code is a segfault, and here it takes down every stream, shell and file transfer, not only the call. systemd restarts the server; open sessions are lost.
+- Audio shares a thread with video relaying, file transfers and garbage collection. A long pause on that thread is a gap in the call.
 
-Cost: a second Bun process while call audio is enabled (memory to be measured in milestone 1).
+Milestone 1 measures both. If it shows gaps that tuning does not remove, the order of fallbacks is: a Worker thread in the same process (unverified: FFI in a Worker inside a compiled binary), then a helper process. The binding's interface (frames in, frames out, status events) is the same in all three, so server and browser code do not change.
 
 ### 3.2 Server
 
 New module `src/server/callaudio/`, registered next to the adb module through `AppRouter`/`AppServices`:
 
-- `helper.ts` spawns and supervises the helper, restarts it with backoff, and exposes frames and state.
+- `pipewire.ts` is the binding from 3.1; `session.ts` owns its lifetime, reconnects with backoff when the PipeWire daemon goes away, and exposes frames and state.
 - `routes.ts` adds `/ws/call-audio` and a `callAudio` field to `GET /api/config`.
+- Access: the feature is off unless switched on by an environment variable, and it refuses to switch on while no password is set. The endpoint then needs a logged-in session and passes the same token, Origin and Host checks as every other WebSocket. With the feature off, the endpoint answers 404 and the page shows no toggle.
 - The server pairs a device with the link by Bluetooth address: the node names carry the phone's address, and `settings get secure bluetooth_address` over adb returned it on the test phone. If a device does not report its address, the toggle is offered on no device and Settings says why.
 - One talker: the first socket to send microphone frames holds the microphone until it closes; other sockets on the same device can listen.
 
@@ -103,13 +104,13 @@ A new endpoint, not a new channel on `/ws/stream`, because the Bluetooth link be
 - PipeWire must run in a session the service user can reach. Proposal: enable lingering for the service user and give the unit that user's `XDG_RUNTIME_DIR`. To be proven in milestone 4; the spike ran PipeWire under a separate throwaway user.
 - Pairing is done once by hand with `bluetoothctl`.
 
-## 4. Decisions needed before any code
+## 4. Decisions
 
-1. **Allow `bun:ffi`.** `DESIGN_DECISIONS.md` D3 says "no native addons, ever" and rules out `.node` binaries. FFI ships no binary but is native code all the same, and Bun's documentation says: "bun:ffi is experimental, with known bugs and limitations. Do not rely on it in production." Proposed wording for D3: FFI is allowed only in the call-audio helper, only against a library already on the host, and the feature must degrade to "not available" without it.
-2. **Helper process or in-process.** Recommended: helper, for the two reasons in 3.1.
-3. **Who may use it.** Anyone who can open the page could talk into a call and hear it. Proposed: off unless enabled in config, and refused while no password is set. The current reference deployment runs without a password behind a LAN-only proxy, so this choice affects it directly.
-4. **Minimum PipeWire 1.4.** Debian 13 ships 1.4.2; other distributions are unchecked. Older versions keep some of the needed functions in headers only; supporting them means calling through function tables by hand.
-5. **First version is audio only**, with call control left to the mirrored screen.
+1. **`bun:ffi` is allowed.** `DESIGN_DECISIONS.md` D3 says "no native addons, ever" and rules out `.node` binaries; that stays. The exception to record: FFI is allowed in `src/server/callaudio/pipewire.ts` only, only against a library already on the host, and the feature must degrade to "not available" without it. Bun's documentation says of it: "bun:ffi is experimental, with known bugs and limitations. Do not rely on it in production."
+2. **One process.** The binding runs inside the server (3.1), with the fallbacks named there if milestone 1 fails.
+3. **No anonymous access.** Off by default, impossible to enable without a password, login required (3.2). The reference deployment runs without a password, so it needs one before it can use the feature.
+4. **Minimum PipeWire 1.4.** Debian 13 ships 1.4.2; other distributions are unchecked. Older versions are refused with a message.
+5. **First version is audio only**, with call control left to the mirrored screen. Section 8 lists what could follow.
 
 ## 5. Milestones
 
@@ -118,8 +119,8 @@ Each ends with something that can be checked; later ones do not start until the 
 | # | Work | Check |
 |---|---|---|
 | 0 | Record the decisions above in `DESIGN_DECISIONS.md` and `ARCHITECTURE.md`. | Reviewed and merged into this branch. |
-| 1 | Helper and bindings on a desktop, no Bluetooth: format parameter built by hand, capture and playback streams, loop pump, pipe framing. | A tone played into a PipeWire loopback comes back bit-identical; 10 minutes with zero dropouts while a video stream is relayed; 200 open/close cycles without a crash; unit tests for the format bytes and framing. This is the go/no-go for the FFI route. |
-| 2 | Server endpoint, protocol types, supervision, `callAudio` in `/api/config`, device matching. | A scripted client exchanges audio through the loopback; killing the helper mid-stream is survived and reported. |
+| 1 | The binding on a desktop, no Bluetooth: format parameter built by hand, capture and playback streams, timer-driven loop pump. | A tone played into a PipeWire loopback comes back bit-identical; 10 minutes with zero dropouts while the same process relays a video stream and a 100 MB file transfer; 200 open/close cycles without a crash; unit tests for the format bytes. This is the go/no-go for FFI in one process. |
+| 2 | Server endpoint, protocol types, access rules, `callAudio` in `/api/config`, device matching. | A scripted client exchanges audio through the loopback; restarting the PipeWire daemon mid-stream is survived and reported; the endpoint is refused without a password and without a session. |
 | 3 | Browser: toggle, capture worklet, playback, status. | Round trip in headless Chromium with a fake microphone; the same by hand in Firefox. |
 | 4 | Real host: PipeWire under the service user, shipped WirePlumber config, real calls. | A call with the test signal verified by the phone-side tap used in the spike; reboot recovery; measured delay; the start/stop click understood. Needs a second phone for calls longer than a voicemail prompt. |
 | 5 | README and architecture docs, an optional smoke step that is skipped when the feature is unavailable, release notes. | `bun run check`, build, smoke on the emulator unchanged; CI green. |
@@ -130,8 +131,9 @@ CI can cover milestones 1 and 2 if the workflow installs PipeWire and runs it wi
 
 | Risk | Handling |
 |---|---|
-| Bun's FFI is experimental | Isolated in the helper; milestone 1 is a hard gate; the pipe protocol lets the helper be replaced without touching server or browser. |
-| Struct offsets typed by hand | One file, covered by a loopback self-test at start-up; refuse unknown PipeWire versions unless overridden. |
+| Bun's FFI is experimental, and a crash in it takes the whole server down | Confined to one file that loads only when the feature is enabled; milestone 1 is a hard gate; the binding's interface lets it move to a Worker or a helper process without touching server or browser. |
+| Audio gaps when the server's thread is busy | Measured in milestone 1 under video and file-transfer load; same fallbacks. |
+| Struct offsets typed by hand | One file, covered by a loopback self-test when the feature is enabled; refuse unknown PipeWire versions unless overridden. |
 | Echo when using loudspeakers | Browser echo cancellation requested; verified in milestone 3; headphones documented as the fallback. |
 | Privacy | Decision 3; microphone only on click; visible live indicator; one talker. |
 | Firefox | The whole app is untested there; milestone 3 includes it. |
@@ -140,3 +142,17 @@ CI can cover milestones 1 and 2 if the workflow installs PipeWire and runs it wi
 ## 7. Leftovers from the spike
 
 On the test Pi: the PipeWire packages, a `btspike` user with the working WirePlumber config, and the pairing. The hands-free role is switched off there (no PipeWire session), so calls stay on the phone. Milestone 4 replaces the `btspike` user; if the feature is dropped, these are removed.
+
+## 8. After the first version
+
+None of this is tested or designed; it is the list "audio only" leaves out.
+
+| Addition | What it needs |
+|---|---|
+| Mute button | Browser only: stop sending microphone frames. Small enough to pull into the first version. |
+| Answer, reject, hang up, dial, keypad tones | The hands-free link carries these commands. PipeWire 1.4 exposes them on a D-Bus telephony interface, so the server needs a D-Bus client. |
+| Incoming-call banner with the caller's number, call state (ringing, active, held) | The same D-Bus interface, plus a status channel to every open page, not only the one with the toggle on. |
+| Phone signal and battery in the page | Reported over the same link; adb already gives battery. |
+| Opus on the wire | Cuts about 256 kbit/s each way to about 24; matters only off the LAN. |
+| VoIP apps (WhatsApp, Signal) | Nothing to build if Android routes them to the headset like a normal call; unknown until tried. |
+| Several phones on one host | One hands-free link per phone and a way to tell them apart; untested whether one adapter holds two. |
