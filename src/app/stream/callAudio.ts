@@ -25,6 +25,8 @@ export interface CallAudioView {
   call: boolean;
   /** this page is the call's microphone and earpiece */
   on: boolean;
+  /** and its microphone is open: the browser's prompt, if any, has been answered */
+  ready: boolean;
   muted: boolean;
   /** another browser is the one talking in the call; this one hears it and can take over */
   taken: boolean;
@@ -135,6 +137,7 @@ export class CallAudio {
       offered: this.offered,
       call,
       on: this.on,
+      ready,
       muted: this.muted,
       taken,
       live: ready && !this.muted && !taken && call,
@@ -168,6 +171,12 @@ export class CallAudio {
     }
     if (generation !== this.generation) {
       closeAudioPath(path);
+      return;
+    }
+    // gone while the rest of the path was being put together: no `ended` event comes for a track that has already ended
+    if (path.media.getAudioTracks().some((track) => track.readyState === "ended")) {
+      closeAudioPath(path);
+      this.switchOff("the microphone went away");
       return;
     }
     this.path = path;
@@ -227,11 +236,14 @@ export class CallAudio {
     try {
       media = await navigator.mediaDevices.getUserMedia({ audio: microphoneConstraints(deviceId) });
     } catch (error) {
+      // an answer that comes after call audio went off, or after another choice, is about nothing any more
+      if (this.path !== path || this.microphoneId !== deviceId) return;
       this.failure = `microphone not available: ${error instanceof Error ? error.message : String(error)}`;
       this.publish();
       return;
     }
-    if (this.path !== path) {
+    // Overtaken: call audio went off, or another microphone was chosen meanwhile and whichever opens last must not win.
+    if (this.path !== path || this.microphoneId !== deviceId) {
       for (const track of media.getTracks()) track.stop();
       return;
     }
@@ -253,14 +265,17 @@ export class CallAudio {
   async setSpeaker(deviceId: string): Promise<void> {
     this.speakerId = deviceId;
     store(SPEAKER_STORAGE_KEY, deviceId);
-    const context: (AudioContext & OutputChoice) | undefined = this.path?.context;
+    const path = this.path;
+    const context: (AudioContext & OutputChoice) | undefined = path?.context;
     if (!context?.setSinkId) return;
+    let failure = "";
     try {
       await context.setSinkId(deviceId);
-      this.failure = "";
     } catch (error) {
-      this.failure = `speaker not available: ${error instanceof Error ? error.message : String(error)}`;
+      failure = `speaker not available: ${error instanceof Error ? error.message : String(error)}`;
     }
+    if (this.path !== path || this.speakerId !== deviceId) return;
+    this.failure = failure;
     this.publish();
   }
 

@@ -17,7 +17,7 @@
  * Needs `bun run build` first, and pipewire ≥ 1.4, wireplumber and pw-loopback on PATH.
  * Exit code 1 when any check fails; the server's log is printed then.
  */
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { G722Decoder, G722Encoder } from "@common/g722.ts";
@@ -122,7 +122,7 @@ interface HeardTone {
 
 interface Heard {
   tones: HeardTone[];
-  /** the loudest block that was neither tone nor the block next to one, where a tone's edge falls */
+  /** the loudest block, at any pitch, that was neither a tone nor the block next to one, where a tone's edge falls */
   floor: number;
 }
 
@@ -138,14 +138,20 @@ function tonesIn(frames: readonly HeardFrame[], since: number, frequency: number
     for (let i = 0; i < frame.pcm.length; i++) times[at + i] = frame.at - (frame.pcm.length - i) / SAMPLES_PER_MS;
     at += frame.pcm.length;
   }
-  const levels: number[] = [];
-  for (let start = 0; start + BLOCK_SAMPLES <= samples.length; start += BLOCK_SAMPLES)
-    levels.push(amplitudeAt(samples, start, frequency));
-  const isTone = (block: number): boolean => (levels[block] ?? 0) >= HEARD_AMPLITUDE;
+  /** per block: how loud `frequency` is, and how loud the block is altogether, both as the amplitude of a sine */
+  const pitched: number[] = [];
+  const overall: number[] = [];
+  for (let start = 0; start + BLOCK_SAMPLES <= samples.length; start += BLOCK_SAMPLES) {
+    pitched.push(amplitudeAt(samples, start, frequency));
+    let energy = 0;
+    for (let i = 0; i < BLOCK_SAMPLES; i++) energy += (samples[start + i] ?? 0) ** 2;
+    overall.push(Math.sqrt((2 * energy) / BLOCK_SAMPLES));
+  }
+  const isTone = (block: number): boolean => (pitched[block] ?? 0) >= HEARD_AMPLITUDE;
   const tones: HeardTone[] = [];
   let floor = 0;
   let open: HeardTone | undefined;
-  levels.forEach((level, block) => {
+  overall.forEach((level, block) => {
     if (isTone(block)) {
       open ??= { at: times[block * BLOCK_SAMPLES] ?? 0, ms: 0 };
       open.ms += BLOCK_MS;
@@ -269,8 +275,13 @@ async function roundTrip(
   const wire = codec === "g722" ? CallAudioFrame.G722 : CallAudioFrame.PCM;
   const frames = listener.frames.filter((frame) => frame.at >= since);
   const { tones, floor } = tonesIn(listener.frames, since, FIRST_VOICE_HZ);
-  const whole = tones.filter((heard) => Math.abs(heard.ms - TONE_MS) <= TONE_TOLERANCE_MS).length;
-  const delays = tones.map((heard, n) => heard.at - (sent[n] ?? 0));
+  // Each tone is looked for where it was sent: a gap inside one makes two pieces of it, not an extra tone.
+  const arrivals = sent.map((at) => tones.filter((tone) => tone.at >= at && tone.at < at + TONE_EVERY_MS));
+  const heard = arrivals.filter((pieces) => pieces.length > 0);
+  const whole = heard.filter(
+    (pieces) => pieces.length === 1 && Math.abs((pieces[0]?.ms ?? 0) - TONE_MS) <= TONE_TOLERANCE_MS,
+  ).length;
+  const delays = arrivals.flatMap((pieces, n) => (pieces[0] ? [pieces[0].at - (sent[n] ?? 0)] : []));
   const delay = median(delays);
   const bytes = frames.reduce(
     (sum, frame) => sum + 1 + (frame.kind === CallAudioFrame.G722 ? frame.pcm.length / 2 : frame.pcm.length * 2),
@@ -280,17 +291,18 @@ async function roundTrip(
   check(
     name,
     frames.every((frame) => frame.kind === wire) &&
-      tones.length === count &&
+      heard.length === count &&
       whole >= count * WHOLE_SHARE &&
       delay < MAX_DELAY_MS &&
       floor < HEARD_AMPLITUDE / 10,
-    `${String(tones.length)}/${String(count)} tones heard, ${String(whole)} whole; delay ${delay.toFixed(0)} ms ` +
+    `${String(heard.length)}/${String(count)} tones heard, ${String(whole)} whole; delay ${delay.toFixed(0)} ms ` +
       `(${Math.min(...delays).toFixed(0)}–${Math.max(...delays).toFixed(0)}); between tones ${floor.toFixed(0)} of ${String(TONE_AMPLITUDE)}; ` +
       `${((bytes * 8) / seconds / 1000).toFixed(0)} kbit/s to the listener`,
   );
 }
 
-async function run(origin: string, phone: { restart(): Promise<void> }, soakSeconds: number): Promise<void> {
+async function run(stage: Stage, soakSeconds: number): Promise<void> {
+  const origin = stage.origin;
   const page = await fetch(`${origin}/`);
   const cookie = page.headers
     .getSetCookie()
@@ -319,8 +331,8 @@ async function run(origin: string, phone: { restart(): Promise<void> }, soakSeco
     const quiet = tonesIn(bob.frames, quietSince, FIRST_VOICE_HZ);
     check(
       "nobody talking is silence, and still audio",
-      quiet.tones.length === 0 && bob.frames.some((frame) => frame.at >= quietSince),
-      `loudest block ${quiet.floor.toFixed(0)}`,
+      quiet.floor < HEARD_AMPLITUDE / 10 && bob.frames.some((frame) => frame.at >= quietSince),
+      `loudest block ${quiet.floor.toFixed(0)} of ${String(TONE_AMPLITUDE)}`,
     );
 
     alice.join("g722");
@@ -362,7 +374,7 @@ async function run(origin: string, phone: { restart(): Promise<void> }, soakSeco
     );
 
     const before = alice.statuses.length;
-    await phone.restart();
+    await stage.restartPhone();
     await until("the call to end with the phone's nodes", 5000, () =>
       alice.statuses.slice(before).some((s) => !s.call),
     );
@@ -382,13 +394,6 @@ async function run(origin: string, phone: { restart(): Promise<void> }, soakSeco
 
 // ---------------------------------------------------------------- the stage
 
-interface Stage {
-  origin: string;
-  phone: { restart(): Promise<void> };
-  serverLog(): Promise<string>;
-  close(): Promise<void>;
-}
-
 async function freePort(): Promise<number> {
   const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
   const port = listener.port;
@@ -396,66 +401,89 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-async function stage(binary: string): Promise<Stage> {
-  const root = mkdtempSync(join(tmpdir(), "webscrcpy-loopback-"));
-  const runtime = join(root, "run");
-  mkdirSync(runtime, { mode: 0o700 });
-  mkdirSync(join(root, "config/wireplumber/wireplumber.conf.d"), { recursive: true });
-  await Bun.write(join(root, "config/wireplumber/wireplumber.conf.d/10-no-hardware.conf"), NO_HARDWARE);
-  // Everything a client would use to find the desktop's own audio or session bus is taken away.
-  const { DBUS_SESSION_BUS_ADDRESS: _bus, PIPEWIRE_REMOTE: _remote, PULSE_SERVER: _pulse, ...inherited } = process.env;
-  const env = {
-    ...inherited,
-    XDG_RUNTIME_DIR: runtime,
-    XDG_CONFIG_HOME: join(root, "config"),
-    XDG_STATE_HOME: join(root, "state"),
-  };
-  const children: Bun.Subprocess[] = [];
-  const spawn = (command: string[], log: string, extra: Record<string, string> = {}): Bun.Subprocess => {
-    const output = openSync(join(root, log), "a");
-    const child = Bun.spawn(command, { env: { ...env, ...extra }, stdout: output, stderr: output });
-    closeSync(output);
-    children.push(child);
-    return child;
-  };
-  const stop = async (child: Bun.Subprocess): Promise<void> => {
-    child.kill();
-    await child.exited;
-  };
-  const close = async (): Promise<void> => {
-    for (const child of children.reverse()) await stop(child);
-    rmSync(root, { recursive: true, force: true });
-  };
-  try {
-    spawn(["pipewire"], "pipewire.log");
-    await until("PipeWire's socket", 10_000, () => existsSync(join(runtime, "pipewire-0")));
-    spawn(["wireplumber"], "wireplumber.log");
-    const startPhone = (): Bun.Subprocess =>
-      spawn(["pw-loopback", "-c", "1", "-m", "[ MONO ]", ...PHONE_NODES], "phone.log");
-    let phone = startPhone();
+const LOGS = ["pipewire.log", "wireplumber.log", "phone.log", "server.log"] as const;
+type LogName = (typeof LOGS)[number];
+
+/** The daemons, the stand-in phone and the server, in a directory of their own. Made before anything starts, so that an interruption at any point can take it all down. */
+class Stage {
+  origin = "";
+  private readonly root = mkdtempSync(join(tmpdir(), "webscrcpy-loopback-"));
+  private readonly env: Record<string, string | undefined>;
+  private readonly children: Bun.Subprocess[] = [];
+  private phone: Bun.Subprocess | undefined;
+
+  constructor() {
+    const runtime = join(this.root, "run");
+    mkdirSync(runtime, { mode: 0o700 });
+    const config = join(this.root, "config/wireplumber/wireplumber.conf.d");
+    mkdirSync(config, { recursive: true });
+    writeFileSync(join(config, "10-no-hardware.conf"), NO_HARDWARE);
+    // Everything a client would use to find the desktop's own audio or session bus is taken away.
+    const {
+      DBUS_SESSION_BUS_ADDRESS: _bus,
+      PIPEWIRE_REMOTE: _remote,
+      PULSE_SERVER: _pulse,
+      ...inherited
+    } = process.env;
+    this.env = {
+      ...inherited,
+      XDG_RUNTIME_DIR: runtime,
+      XDG_CONFIG_HOME: join(this.root, "config"),
+      XDG_STATE_HOME: join(this.root, "state"),
+    };
+  }
+
+  async start(binary: string): Promise<void> {
+    this.spawn(["pipewire"], "pipewire.log");
+    await until("PipeWire's socket", 10_000, () => existsSync(join(this.root, "run/pipewire-0")));
+    this.spawn(["wireplumber"], "wireplumber.log");
+    this.startPhone();
     const port = await freePort();
-    const origin = `http://127.0.0.1:${String(port)}`;
-    spawn([binary], "server.log", { PORT: String(port), DATA_ROOT: join(root, "data"), CALL_AUDIO: "1" });
+    this.origin = `http://127.0.0.1:${String(port)}`;
+    this.spawn([binary], "server.log", { PORT: String(port), DATA_ROOT: join(this.root, "data"), CALL_AUDIO: "1" });
     await until("the server", 15_000, () =>
-      fetch(`${origin}/api/config`).then(
+      fetch(`${this.origin}/api/config`).then(
         (response) => response.ok,
         () => false,
       ),
     );
-    return {
-      origin,
-      phone: {
-        restart: async () => {
-          await stop(phone);
-          phone = startPhone();
-        },
-      },
-      serverLog: () => Bun.file(join(root, "server.log")).text(),
-      close,
-    };
-  } catch (error) {
-    await close();
-    throw error;
+  }
+
+  /** The phone's nodes go away and new ones come under the same names. */
+  async restartPhone(): Promise<void> {
+    this.phone?.kill();
+    await this.phone?.exited;
+    this.startPhone();
+  }
+
+  /** What the processes wrote, for whoever has to find out why a run failed. */
+  logs(names: readonly LogName[]): string {
+    return names
+      .map((name) => {
+        const path = join(this.root, name);
+        return `--- ${name}\n${existsSync(path) ? readFileSync(path, "utf8") : "(not started)"}`;
+      })
+      .join("\n");
+  }
+
+  async close(): Promise<void> {
+    for (const child of this.children.reverse()) {
+      child.kill();
+      await child.exited;
+    }
+    rmSync(this.root, { recursive: true, force: true });
+  }
+
+  private startPhone(): void {
+    this.phone = this.spawn(["pw-loopback", "-c", "1", "-m", "[ MONO ]", ...PHONE_NODES], "phone.log");
+  }
+
+  private spawn(command: string[], log: LogName, extra: Record<string, string> = {}): Bun.Subprocess {
+    const output = openSync(join(this.root, log), "a");
+    const child = Bun.spawn(command, { env: { ...this.env, ...extra }, stdout: output, stderr: output });
+    closeSync(output);
+    this.children.push(child);
+    return child;
   }
 }
 
@@ -464,19 +492,23 @@ function flag(name: string, fallback: string): string {
   return at > 0 ? (Bun.argv[at + 1] ?? fallback) : fallback;
 }
 
-const theStage = await stage(flag("--binary", "./dist/webscrcpy"));
-// interrupted: the daemons must not be left running
+const theStage = new Stage();
+// interrupted, at any point from here on: the daemons must not be left running
 for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.on(signal, () => void theStage.close().then(() => process.exit(130)));
+let started = false;
 let failure: unknown;
 try {
-  await run(theStage.origin, theStage.phone, Number(flag("--soak", "0")));
+  await theStage.start(flag("--binary", "./dist/webscrcpy"));
+  started = true;
+  await run(theStage, Number(flag("--soak", "0")));
 } catch (error) {
   failure = error;
 }
 const failed = checks.filter((entry) => !entry.ok);
 if (failure !== undefined) console.log(`FAIL ${failure instanceof Error ? failure.message : String(failure)}`);
-if (failure !== undefined || failed.length > 0) console.log(`--- server log\n${await theStage.serverLog()}`);
+// a stage that did not come up: every process's log; a check that failed: the server's
+if (failure !== undefined || failed.length > 0) console.log(theStage.logs(started ? ["server.log"] : LOGS));
 await theStage.close();
 console.log(`\n${String(checks.length - failed.length)}/${String(checks.length)} checks passed`);
 process.exit(failure === undefined && failed.length === 0 ? 0 : 1);

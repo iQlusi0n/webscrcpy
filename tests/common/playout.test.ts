@@ -12,8 +12,8 @@ interface ModelQueue {
 }
 
 /** A queue reduced to its count, driven the way PcmQueue and PlayoutQueue drive a Playout. */
-function queue(limits: PlayoutLimits = LIMITS): ModelQueue {
-  const playout = new Playout(limits);
+function queue(limits: PlayoutLimits = LIMITS, capacity = 1000): ModelQueue {
+  const playout = new Playout(limits, capacity);
   let waiting = 0;
   return {
     playout,
@@ -21,6 +21,7 @@ function queue(limits: PlayoutLimits = LIMITS): ModelQueue {
     push(amount: number): void {
       waiting -= playout.pushing(waiting);
       waiting += amount;
+      waiting -= playout.overflow(waiting);
     },
     pull(wanted: number): number {
       const got = playout.take(wanted, waiting);
@@ -146,6 +147,42 @@ describe("Playout", () => {
     expect(q.waiting()).toBe(56);
     steady(q, 100);
     expect(q.playout.cushion).toBe(49);
+  });
+
+  test("a dry run starts the calm count again: what just proved too small does not shrink at once", () => {
+    const q = queue();
+    q.push(6);
+    // nine calm windows, one short of shrinking
+    steady(q, 90);
+    while (q.pull(2) === 2);
+    q.push(2);
+    expect(q.playout.cushion).toBe(6);
+    q.push(6);
+    steady(q, 90);
+    expect(q.playout.cushion).toBe(6);
+    steady(q, 10);
+    expect(q.playout.cushion).toBe(4);
+  });
+
+  test("over its capacity the queue keeps what the next pull and the cushion need", () => {
+    const q = queue(LIMITS, 20);
+    q.push(6);
+    expect(q.pull(2)).toBe(2);
+    // the reader is away
+    q.push(30);
+    expect(q.waiting()).toBe(6);
+    expect(q.pull(2)).toBe(2);
+  });
+
+  test("a cushion and a pull that together exceed the capacity do not keep the queue silent", () => {
+    // deliveries of 5 into a queue of 20, pulls of 8, and a cushion grown to its ceiling of 16
+    const q = queue({ ...LIMITS, start: 16 }, 20);
+    let played = 0;
+    for (let round = 0; round < 40; round++) {
+      q.push(5);
+      if (round % 2 === 1) played += q.pull(8);
+    }
+    expect(played).toBeGreaterThan(100);
   });
 
   test("a cushion that is being used does not shrink", () => {

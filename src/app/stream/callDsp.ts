@@ -94,7 +94,7 @@ export class Resampler {
  * Samples waiting to be played: the far end arrives over a network in bursts while the sound
  * card asks for a steady trickle. How much is kept waiting, when playing starts and what is
  * skipped is Playout's business (common/playout.ts); more than `limit` waiting means the reader
- * stalled, and everything above the cushion is skipped so the delay does not stay.
+ * stalled, and all but what playing needs is skipped so the delay does not stay.
  */
 export class PlayoutQueue {
   private readonly ring: Float32Array;
@@ -107,7 +107,7 @@ export class PlayoutQueue {
     private readonly limit: number,
   ) {
     this.ring = new Float32Array(limit * 2);
-    this.playout = new Playout(limits);
+    this.playout = new Playout(limits, limit);
   }
 
   get size(): number {
@@ -125,7 +125,7 @@ export class PlayoutQueue {
       writeIndex = writeIndex + 1 === capacity ? 0 : writeIndex + 1;
     }
     this.count += source.length;
-    if (this.count > this.limit) this.discard(this.count - Math.min(this.playout.cushion, this.limit));
+    this.discard(this.playout.overflow(this.count));
   }
 
   /** Fills `out`; silence where nothing is ready. */

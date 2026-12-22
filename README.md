@@ -5,7 +5,7 @@
 Android screen mirroring and control from a browser. A single Bun binary pushes Genymobile's vanilla [scrcpy-server](https://github.com/Genymobile/scrcpy) to the phone over ADB and bridges its video/audio/control sockets onto one WebSocket; the browser decodes with WebCodecs and sends touch, keyboard, UHID mouse/keyboard, clipboard and files back.
 
 <p align="center">
-  <img src="docs/screenshots/stream.png" alt="A phone mirrored in the browser: the toolbar with keys, screenshot, rotate, clipboard and input modes beside the live picture" width="860">
+  <img src="docs/screenshots/stream.png" alt="A Pixel 8a mirrored in the browser: the toolbar with keys, screenshot, rotate, clipboard, input modes and the call buttons beside the live picture" width="860">
 </p>
 
 Inspired by [ws-scrcpy-web](https://github.com/bilbospocketses/ws-scrcpy-web) (behaviour, not code). Design records live in `docs/` — the short version: Bun, no native addons, no runtime downloads, `adb` is yours, HTTPS is your reverse proxy's job, phones over USB first.
@@ -123,7 +123,7 @@ What to know before switching it on:
 - **The phone sends every call to the host** while the two are connected over Bluetooth, whether or not a browser is listening. To take a call on the phone itself, pick another audio route on its call screen.
 - The WirePlumber file is not optional. Without its last rule the host plays the far end on its own output and feeds its own input into the call, and a host without a sound card sends the caller's voice straight back to them.
 - Call audio has no protection of its own yet: whoever can open the page can hear and speak in a call. Set a password.
-- The headset button pulses while a call is up and no browser has taken its audio; it shows red while your microphone is in the call, and the bar under the mute button is your microphone's level.
+- The headset button pulses while a call is up and this browser has not switched call audio on; it shows red while your microphone is in the call, and the bar under the mute button is your microphone's level.
 - One browser talks at a time; others can listen, and take the microphone with the button that replaces mute for them.
 - Hang up is greyed out when no call is up: without one, Android takes that key for "sleep". Answer with nothing ringing opens the dialler.
 - Each direction is 64 kbit/s of audio (G.722); it was 256.

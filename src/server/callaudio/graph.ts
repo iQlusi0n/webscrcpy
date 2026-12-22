@@ -147,7 +147,7 @@ export function monoS16FormatPod(rate: number): Uint8Array {
  * Bytes waiting to be played: a jitter buffer. The writer and the reader run on different
  * clocks and neither is punctual, so some audio is kept waiting between them; how much, and
  * when playing starts and what is thrown away, is Playout's business (common/playout.ts).
- * Bounded as well: with more than `capacity` waiting, everything above the cushion goes, so a
+ * Bounded as well: with more than `capacity` waiting, all but what playing needs goes, so a
  * reader that stalled costs one jump and not a delay for the rest of the call.
  */
 export class PcmQueue {
@@ -158,11 +158,8 @@ export class PcmQueue {
   /** bytes thrown away, for any of the reasons above */
   dropped = 0;
 
-  constructor(
-    private readonly capacity: number,
-    limits: PlayoutLimits,
-  ) {
-    this.playout = new Playout(limits);
+  constructor(capacity: number, limits: PlayoutLimits) {
+    this.playout = new Playout(limits, capacity);
   }
 
   get size(): number {
@@ -184,7 +181,7 @@ export class PcmQueue {
     this.skip(this.playout.pushing(this.queued));
     this.chunks.push(pcm);
     this.queued += pcm.length;
-    if (this.queued > this.capacity) this.skip(this.queued - Math.min(this.playout.cushion, this.capacity));
+    this.skip(this.playout.overflow(this.queued));
   }
 
   /** Fills `out` from the queue and zeroes whatever the queue could not supply. Returns the bytes supplied. */
@@ -204,9 +201,12 @@ export class PcmQueue {
     return written;
   }
 
-  /** Throws away the oldest `bytes`, rounded up to whole samples: everything after would be shifted by a byte. */
+  /**
+   * Throws away the oldest `bytes`, less a byte when that is not whole samples: everything after
+   * would be shifted by a byte. Down, not up: what is left must still be what playing asked for.
+   */
   private skip(bytes: number): void {
-    let left = Math.min(bytes + (bytes % BYTES_PER_SAMPLE), this.queued);
+    let left = Math.min(bytes - (bytes % BYTES_PER_SAMPLE), this.queued);
     this.dropped += left;
     while (left > 0) {
       const head = this.chunks[0];

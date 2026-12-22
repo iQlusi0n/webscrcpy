@@ -117,8 +117,8 @@ describe("PcmQueue", () => {
     const queue = new PcmQueue(4, limits(2));
     queue.push(bytes(1, 2, 3, 4));
     queue.push(bytes(5, 6, 7));
-    // 5 bytes over the cushion: 6 go, so the next sample still starts on an even byte
-    expect(queue.dropped).toBe(6);
-    expect(queue.size).toBe(1);
+    // 5 bytes over the cushion: 4 go, so the next sample still starts on an even byte
+    expect(queue.dropped).toBe(4);
+    expect(queue.size).toBe(3);
   });
 });

@@ -118,6 +118,8 @@ class StreamSession implements StreamHandle {
   private readonly dropPush: DropPush;
   private readonly callAudio: CallAudio | null;
   private readonly callPanel: CallPanel;
+  /** bumped by every request to show or hide the panel, so a slow listing can tell it was overtaken */
+  private callPanelRequest = 0;
   private readonly onDevicesChanged = (): void => {
     if (this.callPanel.open) void this.showCallDevices(true);
   };
@@ -232,7 +234,7 @@ class StreamSession implements StreamHandle {
             this.toolbar.setCallAudio(view);
             this.showCallNote(view.note);
             // the choice belongs to an open microphone
-            if (!view.on) void this.showCallDevices(false);
+            if (!view.ready) void this.showCallDevices(false);
           },
           (level) => this.toolbar.setCallLevel(level),
         )
@@ -408,9 +410,11 @@ class StreamSession implements StreamHandle {
   }
 
   private async showCallDevices(open: boolean): Promise<void> {
+    const request = ++this.callPanelRequest;
     const devices = open ? await this.callAudio?.devices() : undefined;
-    // call audio may have gone off while the browser listed them
-    if (devices && this.callAudio?.view.on) this.callPanel.show(devices);
+    // closed, or call audio switched off, or the stream ended, while the browser listed them
+    if (request !== this.callPanelRequest) return;
+    if (devices && this.callAudio?.view.ready) this.callPanel.show(devices);
     else this.callPanel.hide();
     this.toolbar.setCallDevicesOpen(this.callPanel.open);
   }
@@ -420,6 +424,7 @@ class StreamSession implements StreamHandle {
     this.teardownMedia();
     clearTimeout(this.callNoteTimer);
     this.callNote.hidden = true;
+    this.callPanelRequest++;
     this.callPanel.hide();
     navigator.mediaDevices?.removeEventListener("devicechange", this.onDevicesChanged);
     this.toolbar.destroy();

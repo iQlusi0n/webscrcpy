@@ -14,6 +14,10 @@
  * A source that stops on purpose (a muted microphone) is not a late delivery: a gap longer than
  * `pause` changes nothing, and what was left waiting from before it is thrown away.
  *
+ * The queue also has a capacity, for the reader that stalls. Playing never waits for more than
+ * the capacity can hold: with a large cushion and large pulls, cushion plus pull can exceed it,
+ * and a queue cut back to less than it needs to start would stay silent for good.
+ *
  * Pure bookkeeping in the queue's own unit (bytes or samples); the queues are PcmQueue on the
  * server (callaudio/graph.ts) and PlayoutQueue in the page (stream/callDsp.ts).
  */
@@ -63,10 +67,16 @@ export class Playout {
   private low = Number.POSITIVE_INFINITY;
   private played = 0;
   private calm = 0;
+  /** the size of the last pull: what a queue must hold beyond the cushion to serve the next one */
+  private lastWanted = 0;
   /** times the queue ran dry with more still coming */
   underruns = 0;
 
-  constructor(private readonly limits: PlayoutLimits) {
+  constructor(
+    private readonly limits: PlayoutLimits,
+    /** the most the queue may hold; above it the reader has stalled */
+    private readonly capacity: number,
+  ) {
     this.level = limits.start;
   }
 
@@ -88,9 +98,19 @@ export class Playout {
     if (gap > this.limits.pause) return waiting;
     if (wentDry) {
       this.underruns += 1;
+      // the calm before it does not count towards shrinking what just proved too small
+      this.calm = 0;
       this.level = Math.min(this.limits.ceiling, this.level + Math.max(this.limits.step, this.level >> 1));
     }
     return 0;
+  }
+
+  /**
+   * Something was added and the queue now holds `waiting`. Returns how much to throw away: all
+   * but what playing needs to start (or go on) once the queue is over its capacity, else nothing.
+   */
+  overflow(waiting: number): number {
+    return waiting > this.capacity ? waiting - this.startAt(this.lastWanted) : 0;
   }
 
   /**
@@ -99,8 +119,9 @@ export class Playout {
    */
   take(wanted: number, waiting: number): number {
     this.sincePush += wanted;
+    this.lastWanted = wanted;
     if (!this.playing) {
-      if (waiting === 0 || waiting < this.level + wanted) return 0;
+      if (waiting === 0 || waiting < this.startAt(wanted)) return 0;
       this.playing = true;
       this.restartWindow();
     }
@@ -133,6 +154,11 @@ export class Playout {
     }
     const excess = low - this.level;
     return excess >= this.limits.step ? excess : 0;
+  }
+
+  /** What must be waiting for a pull of `wanted` to start playing: the pull and the cushion, as far as the queue can hold both. */
+  private startAt(wanted: number): number {
+    return Math.min(this.level + wanted, this.capacity);
   }
 
   private restartWindow(): void {

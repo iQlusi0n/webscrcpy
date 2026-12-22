@@ -309,6 +309,7 @@ class PipeWireGraph implements Graph {
     const bytesPerMs = (options.rate * BYTES_PER_SAMPLE) / 1000;
     const queue = new PcmQueue(PLAYBACK_QUEUE_MS * bytesPerMs, playoutLimits(options.rate * BYTES_PER_SAMPLE));
     let statsAt = performance.now();
+    let reportedUnderruns = 0;
     const stream = this.openStream(options, PW_DIRECTION_OUTPUT, (handle) => {
       const buffer = lib.pw_stream_dequeue_buffer(handle);
       if (buffer === null) return;
@@ -324,9 +325,11 @@ class PipeWireGraph implements Graph {
         chunk.setInt32(SPA_CHUNK.stride, BYTES_PER_SAMPLE, true);
       }
       lib.pw_stream_queue_buffer(handle, buffer);
+      // A dry run is reported at once: a call that ends before the next round would take it along unlogged.
       const now = performance.now();
-      if (now - statsAt < PLAYBACK_STATS_EVERY_MS) return;
+      if (queue.underruns === reportedUnderruns && now - statsAt < PLAYBACK_STATS_EVERY_MS) return;
       statsAt = now;
+      reportedUnderruns = queue.underruns;
       options.onStats?.({
         underruns: queue.underruns,
         droppedMs: Math.round(queue.dropped / bytesPerMs),
