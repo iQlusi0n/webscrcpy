@@ -1,6 +1,6 @@
 # Call audio: plan and record
 
-**Status: built on branch `feature/call-audio`, milestones 0 to 7 done.** What is still open is in section 7. How to set it up is in the README; how it works now is in `ARCHITECTURE.md` section 3.
+**Status: on `main` since 0.2.0, milestones 0 to 7 done.** What is still open is in section 7. How to set it up is in the README; how it works now is in `ARCHITECTURE.md` section 3.
 
 Use the browser's microphone and speakers for the phone's calls: the host becomes the phone's Bluetooth hands-free headset, and webscrcpy carries the call audio between that link and the page. Dialling stays on the mirrored screen.
 
