@@ -3,7 +3,7 @@
  * opens /ws/stream and wires decoding, audio, input and clipboard. See types.ts for the contract.
  */
 import "./stream.css";
-import type { DeviceStreamSettings, ScreenStateResponse } from "@common/api.ts";
+import type { CallStateResponse, DeviceStreamSettings, ScreenStateResponse } from "@common/api.ts";
 import type { ProbeResult, StreamMetadata } from "@common/protocol.ts";
 import { KeyAction, type VideoCodec } from "@common/scrcpy.ts";
 import { isSerial, VIDEO_CODECS } from "@common/validate.ts";
@@ -17,6 +17,7 @@ import { DropPush } from "./dropPush.ts";
 import { ClipboardSync } from "./input/clipboard.ts";
 import { DpadInput } from "./input/dpad.ts";
 import { KeyboardInput } from "./input/keyboard.ts";
+import { AndroidKey } from "./input/keycodes.ts";
 import { isTextEntry, TextOutbox } from "./input/text.ts";
 import { TouchInput } from "./input/touch.ts";
 import { UhidInput } from "./input/uhid.ts";
@@ -106,6 +107,8 @@ class StreamSession implements StreamHandle {
   private readonly callNote: HTMLElement;
   private callNoteText = "";
   private callNoteTimer: number | undefined;
+  /** the note showing is the answer to a button, not call audio's state */
+  private callNoteIsAnswer = false;
   private readonly toolbar: Toolbar;
   private readonly video: VideoRenderer;
   private readonly statsOverlay: StatsOverlay;
@@ -197,6 +200,7 @@ class StreamSession implements StreamHandle {
         callAudio: (on) => void this.callAudio?.setOn(on),
         callMute: (muted) => this.callAudio?.setMuted(muted),
         callTake: () => this.callAudio?.take(),
+        callEnd: () => this.hangUp(),
         callDevices: (open) => void this.showCallDevices(open),
       },
     );
@@ -396,17 +400,48 @@ class StreamSession implements StreamHandle {
     this.audio = null;
   }
 
-  /** Says for a few seconds what the call button's tooltip keeps saying: a touch screen shows no tooltip, and a switch-on that failed shows nothing else. */
-  private showCallNote(note: string): void {
-    if (note === this.callNoteText) return;
-    this.callNoteText = note;
+  /**
+   * Says for a few seconds what the call button's tooltip keeps saying: a touch screen shows no
+   * tooltip, and a switch-on that failed shows nothing else. `answer`: what a button press came
+   * to, which no tooltip says at all; call audio's next state does not cut it short.
+   */
+  private showCallNote(note: string, answer = false): void {
+    if (!answer && (this.callNoteIsAnswer || note === this.callNoteText)) return;
+    if (!answer) this.callNoteText = note;
+    this.callNoteIsAnswer = answer;
     clearTimeout(this.callNoteTimer);
     this.callNote.textContent = note;
     this.callNote.hidden = note === "";
     if (note)
       this.callNoteTimer = window.setTimeout(() => {
         this.callNote.hidden = true;
+        this.callNoteIsAnswer = false;
       }, CALL_NOTE_MS);
+  }
+
+  /**
+   * The hang-up key, sent only into a call. A phone with no call takes ENDCALL for "go to sleep",
+   * which locks one that has a PIN, and the call's audio (all the page knows of a call) outlives
+   * the call by seconds: so the phone is asked first, and the key follows its answer at once.
+   */
+  private async hangUp(): Promise<boolean> {
+    let state: CallStateResponse | undefined;
+    try {
+      const res = await fetch(`/api/devices/call-state?serial=${encodeURIComponent(this.serial)}`);
+      if (res.ok) state = (await res.json()) as CallStateResponse;
+    } catch {
+      // offline or restarting: nothing is sent on a guess
+    }
+    if (state?.inCall !== true) {
+      this.showCallNote(
+        state ? "no call to hang up" : "could not ask the phone about its call; nothing was sent",
+        true,
+      );
+      return false;
+    }
+    this.send(injectKeycode(KeyAction.DOWN, AndroidKey.ENDCALL, 0, 0));
+    this.send(injectKeycode(KeyAction.UP, AndroidKey.ENDCALL, 0, 0));
+    return true;
   }
 
   private async showCallDevices(open: boolean): Promise<void> {

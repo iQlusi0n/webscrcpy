@@ -1,5 +1,6 @@
 /** HTTP routes under /api/devices that need the adb daemon (api.ts shapes). */
 import type {
+  CallStateResponse,
   ConnectRequest,
   DeleteFilesRequest,
   DeleteFilesResponse,
@@ -14,6 +15,19 @@ import { type AdbService, describe } from "./service.ts";
 
 export const SCREEN_STATE_COMMAND =
   "dumpsys power 2>/dev/null | grep -m1 mWakefulness; dumpsys window 2>/dev/null | grep -m1 -i isKeyguardShowing";
+/**
+ * One line for each SIM slot, then Telecom's calls. Telecom last: it is the one the hang-up key
+ * is handed to, so its answer should be the freshest.
+ */
+export const CALL_STATE_COMMAND =
+  "dumpsys telephony.registry 2>/dev/null | grep mCallState=; dumpsys telecom 2>/dev/null | grep -F '[Call id='";
+/**
+ * The states of a call that Telecom ends or rejects on ENDCALL (TelecomServiceImpl.endCallInternal),
+ * and ANSWERED, where a call stays for about a second after it was picked up: the key ends it
+ * there too (tried on Android 14). What stands between the id and the state differs by version:
+ * nothing on Android 14, a `tId=` on Android 17.
+ */
+const ENDABLE_CALL = /\[Call id=[^\n]*?, state=(?:RINGING|SIMULATED_RINGING|ANSWERED|DIALING|PULLING|ACTIVE|ON_HOLD)\b/;
 const MAX_DELETE_PATHS = 1000;
 const SLEEP_WAKE_SETTLE_MS = 500;
 const CONNECT_TIMEOUT_MS = 12_000;
@@ -27,6 +41,17 @@ export function parseScreenStateOutput(output: string): ScreenStateResponse {
     awake: awake ? awake[1]?.toLowerCase() === "awake" : true,
     locked: keyguard ? keyguard[1]?.toLowerCase() === "true" : false,
   };
+}
+
+/**
+ * In a call when a SIM slot is not idle (TelephonyManager's states: 0 idle, 1 ringing, 2 off the
+ * hook) and Telecom lists a call it would end. Both, because each alone is wrong at times: a
+ * call rings in the telephony registry a moment before Telecom has it, and ENDCALL in that moment
+ * ends nothing; a call that is Telecom's alone is a VoIP app's, where nobody has seen what the key
+ * does. Anything unreadable is no call: the key this guards must not be sent on a guess.
+ */
+export function parseCallStateOutput(output: string): CallStateResponse {
+  return { inCall: /mCallState=[12]\b/.test(output) && ENDABLE_CALL.test(output) };
 }
 
 /** Own-property check: "constructor" / "__proto__" must not read through the prototype chain. */
@@ -100,6 +125,16 @@ export function registerRoutes(router: AppRouter, service: AdbService, services:
     if (!isSerial(serial)) throw new HttpError(400, "invalid serial");
     try {
       return Response.json(await readScreenState(serial));
+    } catch (error) {
+      throw new HttpError(502, describe(error));
+    }
+  });
+
+  router.route("GET", "/api/devices/call-state", "auth", async (ctx) => {
+    const serial = ctx.url.searchParams.get("serial");
+    if (!isSerial(serial)) throw new HttpError(400, "invalid serial");
+    try {
+      return Response.json(parseCallStateOutput(await service.shellText(serial, CALL_STATE_COMMAND)));
     } catch (error) {
       throw new HttpError(502, describe(error));
     }

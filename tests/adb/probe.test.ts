@@ -5,7 +5,12 @@ import {
   parseWmDensity,
   parseWmSize,
 } from "../../src/server/adb/probe.ts";
-import { isConnectedReply, isSleepWakeAction, parseScreenStateOutput } from "../../src/server/adb/routes.ts";
+import {
+  isConnectedReply,
+  isSleepWakeAction,
+  parseCallStateOutput,
+  parseScreenStateOutput,
+} from "../../src/server/adb/routes.ts";
 import { describeForUser } from "../../src/server/adb/service.ts";
 import {
   classifyKind,
@@ -21,6 +26,51 @@ describe("wm parsers", () => {
     expect(parseWmSize("garbage")).toBeUndefined();
     expect(parseWmDensity("Physical density: 420")).toBe(420);
     expect(parseWmDensity("")).toBeUndefined();
+  });
+});
+
+describe("parseCallStateOutput", () => {
+  /** A line of `dumpsys telecom` as an Android 14 emulator prints it. */
+  const telecom = (state: string): string =>
+    `    [Call id=TC@6, state=${state}, tpac=ComponentInfo{com.android.phone/com.android.services.telephony.TelephonyConnectionService}, 1, UserHandle{0}, cmgr=…]`;
+
+  test("in a call when a SIM slot is not idle and Telecom has a call the key would end", () => {
+    expect(parseCallStateOutput(`    mCallState=0\n    mCallState=2\n${telecom("ACTIVE")}`)).toEqual({ inCall: true });
+    expect(parseCallStateOutput(`mCallState=1\n${telecom("RINGING")}`)).toEqual({ inCall: true });
+    expect(parseCallStateOutput(`mCallState=2\n${telecom("DIALING")}`)).toEqual({ inCall: true });
+    expect(parseCallStateOutput(`mCallState=2\n${telecom("ON_HOLD")}`)).toEqual({ inCall: true });
+    // just picked up: not yet ACTIVE for about a second
+    expect(parseCallStateOutput(`mCallState=2\n${telecom("ANSWERED")}`)).toEqual({ inCall: true });
+  });
+
+  test("reads the line as a Pixel 8a on Android 17 prints it, with a field between id and state", () => {
+    const line =
+      "    [Call id=TC@21, tId=1391, state=ACTIVE, tpac=ComponentInfo{com.android.phone/com.android.services.telephony.TelephonyConnectionService}, 2, UserHandle{0}, cmgr=…]";
+    expect(parseCallStateOutput(`    mCallState=0\n    mCallState=2\n${line}\n${line}\n`)).toEqual({ inCall: true });
+    expect(
+      parseCallStateOutput(`    mCallState=0\n    mCallState=2\n${line.replace("ACTIVE", "DISCONNECTED")}`),
+    ).toEqual({
+      inCall: false,
+    });
+  });
+
+  test("ringing that Telecom does not have yet is no call: the key would end nothing", () => {
+    expect(parseCallStateOutput("mCallState=1")).toEqual({ inCall: false });
+  });
+
+  test("a call that has ended but is still listed is no call", () => {
+    expect(parseCallStateOutput(`mCallState=0\n${telecom("DISCONNECTED")}`)).toEqual({ inCall: false });
+    expect(parseCallStateOutput(`mCallState=2\n${telecom("DISCONNECTING")}`)).toEqual({ inCall: false });
+  });
+
+  test("a call that is Telecom's alone, a VoIP app's, is no call to this check", () => {
+    expect(parseCallStateOutput(`mCallState=0\nmCallState=0\n${telecom("ACTIVE")}`)).toEqual({ inCall: false });
+  });
+
+  test("anything it cannot read is no call: the hang-up key must not go out on a guess", () => {
+    expect(parseCallStateOutput("")).toEqual({ inCall: false });
+    expect(parseCallStateOutput("Can't find service: telephony.registry")).toEqual({ inCall: false });
+    expect(parseCallStateOutput(`mCallState=20\n${telecom("ACTIVE")}`)).toEqual({ inCall: false });
   });
 });
 

@@ -4,7 +4,7 @@
  * stream framing (with the browser's own config/Annex-B parsers run on real encoder output),
  * control injection (app start, keys, multi-touch, tap, clipboard ack, rotation), teardown on the
  * device, concurrent and aborted sessions, audio, every codec the device offers, the pty shell,
- * the file channel, power control and, where the server offers it, call audio.
+ * the file channel, power control, the call state and, where the server offers it, call audio.
  *
  *   bun run smoke [--url http://127.0.0.1:8000] [--serial S] [--password P]
  *                 [--codecs h264,h265] [--skip rotate,power]
@@ -13,7 +13,13 @@
  * device on the home screen. Exit code 1 when any step fails.
  */
 import { randomBytes } from "node:crypto";
-import type { ConfigResponse, DeleteFilesResponse, LoginResponse, ScreenStateResponse } from "@common/api.ts";
+import type {
+  CallStateResponse,
+  ConfigResponse,
+  DeleteFilesResponse,
+  LoginResponse,
+  ScreenStateResponse,
+} from "@common/api.ts";
 import {
   type CallAudioStatus,
   ChannelId,
@@ -864,6 +870,29 @@ async function main(): Promise<void> {
     });
     if (asleep.awake || !awake.awake) throw new Error(`sleep → awake=${asleep.awake}, wake → awake=${awake.awake}`);
     return `was awake=${state.awake} locked=${state.locked}; sleep and wake both took effect`;
+  });
+
+  await step("callstate", args.skip, async () => {
+    const serial = need(device, "device").serial;
+    // what the hang-up button asks before it sends its key: the route's answer against the device's own
+    const state = await client.request<CallStateResponse>(
+      "GET",
+      `/api/devices/call-state?serial=${encodeURIComponent(serial)}`,
+    );
+    const shell = need(admin, "shell");
+    const slots = [...(await shell.run("dumpsys telephony.registry | grep mCallState=")).matchAll(/mCallState=(\d+)/g)];
+    if (slots.length === 0) throw new Error("the device reports no call state at all");
+    // the section the route reads Telecom's calls from: without it the hang-up button could never send its key
+    if (!(await shell.run("dumpsys telecom | grep -m1 mCalls")).includes("mCalls"))
+      throw new Error("dumpsys telecom has no mCalls section on this device");
+    const idle = slots.every((slot) => slot[1] === "0");
+    if (idle && state.inCall) throw new Error("the route says a call is up, the device says every SIM slot is idle");
+    // During a call the route must say so, or the button is dead on this device: the line's format is the device's own.
+    if (!idle && !state.inCall) {
+      const calls = await shell.run("dumpsys telecom | grep -F '[Call id=' | cut -c1-80");
+      throw new Error(`a SIM slot is in a call and the route says none; Telecom lists: ${calls.trim() || "nothing"}`);
+    }
+    return `SIM slots ${slots.map((slot) => slot[1]).join("/")}, inCall=${String(state.inCall)}`;
   });
 
   await step("callaudio", args.skip, async () => {

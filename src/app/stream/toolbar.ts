@@ -21,6 +21,8 @@ export interface ToolbarCallbacks {
   callMute(muted: boolean): void;
   /** take the call's microphone from the browser that holds it */
   callTake(): void;
+  /** Hang up, or reject what is ringing. Resolves to whether the key went to the phone: it is not sent when the phone has no call. */
+  callEnd(): Promise<boolean>;
   /** show or hide the choice of microphone and speaker */
   callDevices(open: boolean): void;
 }
@@ -76,11 +78,10 @@ const CALL_MUTE_TITLE = "Mute your microphone in the call";
 const CALL_TAKE_TITLE = "Take the microphone: another browser is the one talking in this call";
 const CALL_DEVICES_TITLE = "Choose the microphone and the speaker for calls";
 const CALL_ANSWER_TITLE = "Answer the call that is ringing";
-const CALL_END_TITLE = "Hang up";
+const CALL_END_TITLE = "Hang up, or reject the call that is ringing";
 /**
- * After a press, hang up stays disabled until the call's audio is gone, and at the longest this
- * long (the key did nothing: no stream, or the phone ignored it). The link takes 2 to 3 s to drop
- * the audio of a call that has ended.
+ * After the key was sent, hang up stays disabled until the call's audio is gone, and at the
+ * longest this long (no audio was up: the call was ringing, or is not this link's).
  */
 const HANG_UP_SETTLE_MS = 6000;
 
@@ -101,7 +102,9 @@ export class Toolbar {
   private level = 0;
   /** a call's audio is up, as the last `setCallAudio` said */
   private callUp = false;
-  /** set while a press of hang up is taking effect */
+  /** from a press of hang up until it has taken effect, or turned out to have none */
+  private hangingUp = false;
+  /** runs once the key has been sent */
   private hangUpTimer: number | undefined;
 
   constructor(
@@ -162,12 +165,11 @@ export class Toolbar {
     this.devicesButton = this.actionButton(CALL_DEVICES_TITLE, "callDevices", () =>
       cb.callDevices(this.devicesButton.getAttribute("aria-pressed") !== "true"),
     );
-    // The phone's own call keys. Hanging up is offered only during a call: with none, the phone takes the key for "sleep".
+    // The phone's own call keys. A phone with no call takes the hang-up key for "sleep": that one is asked for (callEnd), not sent from here.
     const answerButton = this.actionButton(CALL_ANSWER_TITLE, "callAnswer", () => this.tapKey(AndroidKey.CALL));
     answerButton.classList.add("stream-toolbar-answer");
     this.endButton = this.actionButton(CALL_END_TITLE, "callEnd", () => this.hangUp());
     this.endButton.classList.add("stream-toolbar-end");
-    this.endButton.disabled = true;
     for (const toggle of [this.callButton, this.muteButton, this.devicesButton])
       toggle.setAttribute("aria-pressed", "false");
     for (const later of [this.muteButton, this.takeButton, this.devicesButton]) later.hidden = true;
@@ -184,12 +186,9 @@ export class Toolbar {
   setCallAudio(view: CallAudioView): void {
     const shown = [this.callGroup, this.muteButton, this.takeButton, this.devicesButton].map((e) => e.hidden);
     this.callGroup.hidden = !view.offered;
+    // the audio of the call that was hung up is gone: the next press is about another call
+    if (this.hangUpTimer !== undefined && this.callUp && !view.call) this.releaseHangUp();
     this.callUp = view.call;
-    if (!view.call) {
-      clearTimeout(this.hangUpTimer);
-      this.hangUpTimer = undefined;
-    }
-    this.endButton.disabled = !view.call || this.hangUpTimer !== undefined;
     this.callButton.setAttribute("aria-pressed", view.on ? "true" : "false");
     this.callButton.classList.toggle("stream-toolbar-live", view.live);
     // a call is up and its audio is going nowhere: the button to press
@@ -235,18 +234,25 @@ export class Toolbar {
   }
 
   /**
-   * One ENDCALL per call. The call ends at once but the button's own condition, the call's audio,
-   * outlives it by seconds; a second press in that time would reach a phone with no call, which
-   * takes the key for "sleep" and locks.
+   * One press at a time, and one key per call: while the phone is being asked, and after the key
+   * went out until the call's audio is gone, the button is disabled. The audio outlives the call
+   * by seconds, and nothing here knows of the call itself.
    */
   private hangUp(): void {
-    if (this.hangUpTimer !== undefined) return;
-    this.tapKey(AndroidKey.ENDCALL);
+    if (this.hangingUp) return;
+    this.hangingUp = true;
     this.endButton.disabled = true;
-    this.hangUpTimer = window.setTimeout(() => {
-      this.hangUpTimer = undefined;
-      this.endButton.disabled = !this.callUp;
-    }, HANG_UP_SETTLE_MS);
+    void this.cb.callEnd().then((sent) => {
+      if (sent) this.hangUpTimer = window.setTimeout(() => this.releaseHangUp(), HANG_UP_SETTLE_MS);
+      else this.releaseHangUp();
+    });
+  }
+
+  private releaseHangUp(): void {
+    clearTimeout(this.hangUpTimer);
+    this.hangUpTimer = undefined;
+    this.hangingUp = false;
+    this.endButton.disabled = false;
   }
 
   /**

@@ -97,6 +97,14 @@ export interface ScreenStateResponse {
   awake: boolean;
   locked: boolean;
 }
+/**
+ * GET /api/devices/call-state?serial= → {inCall}: the device says a telephone call is ringing,
+ * being dialled or connected. Asked right before the page sends the hang-up key, which a phone
+ * with no call takes for "go to sleep".
+ */
+export interface CallStateResponse {
+  inCall: boolean;
+}
 /** POST /api/devices/sleep-wake {serial, action:'sleep'|'wake'} → {awake} */
 export interface SleepWakeRequest {
   serial: string;

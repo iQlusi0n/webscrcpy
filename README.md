@@ -125,7 +125,7 @@ What to know before switching it on:
 - Call audio has no protection of its own yet: whoever can open the page can hear and speak in a call. Set a password.
 - The headset button pulses while a call is up and this browser has not switched call audio on; it shows red while your microphone is in the call, and the bar under the mute button is your microphone's level.
 - One browser talks at a time; others can listen, and take the microphone with the button that replaces mute for them.
-- Hang up is greyed out when no call is up: without one, Android takes that key for "sleep". Answer with nothing ringing opens the dialler.
+- Hang up asks the phone first and sends its key only into a telephone call, ringing or connected: with no call, Android takes that key for "sleep". Answer with nothing ringing opens the dialler.
 - Each direction is 64 kbit/s of audio (G.722); it was 256.
 - Sound takes about a quarter of a second to get from the browser into the call, more than half of it in Bluetooth and the phone. With loudspeakers the browser's echo cancellation has to keep the caller from hearing themselves, which was not tried; use a headset if they do.
 
