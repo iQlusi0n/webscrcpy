@@ -52,6 +52,28 @@ jobs:
           path: dist/webscrcpy
           if-no-files-found: error
 
+  call-audio:
+    name: Call audio through a loopback (PipeWire 1.4)
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The binding takes PipeWire 1.4 or newer and the runner's own distribution ships an older one.
+    container: debian:trixie
+    steps:
+      - name: PipeWire, WirePlumber and what the actions need
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git unzip pipewire pipewire-bin wireplumber
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      # A PipeWire of its own, a loopback for the phone, two sockets for two browsers: the worker
+      # thread, both wire forms, the microphone changing hands, the phone's nodes replaced.
+      - run: bun run loopback
+
   device-smoke:
     name: Device smoke (Android 14 emulator)
     needs: check

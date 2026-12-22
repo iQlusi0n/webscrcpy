@@ -3,6 +3,8 @@
 export const AndroidKey = {
   HOME: 3,
   BACK: 4,
+  CALL: 5,
+  ENDCALL: 6,
   DPAD_UP: 19,
   DPAD_DOWN: 20,
   DPAD_LEFT: 21,

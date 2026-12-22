@@ -278,6 +278,36 @@ describe("CallAudioSession", () => {
     expect(bob.last()?.microphone).toBe("yours");
   });
 
+  test("another browser in the call can take the microphone, and the one who had it is told", () => {
+    const { session, graph, listen } = setup();
+    session.start();
+    const alice = listen();
+    const bob = listen();
+    const watching = listen();
+    graph().listener.added(SOURCE);
+    graph().listener.added(SINK);
+    const written = (): Uint8Array[] => graph().playbacks[0]?.written ?? [];
+    alice.member.join();
+    bob.member.join();
+    alice.member.microphone(Uint8Array.of(1, 1));
+
+    // only from inside the call
+    watching.member.take();
+    expect(alice.last()?.microphone).toBe("yours");
+
+    bob.member.take();
+    expect(bob.last()?.microphone).toBe("yours");
+    expect(alice.last()?.microphone).toBe("taken");
+    alice.member.microphone(Uint8Array.of(2, 2));
+    bob.member.microphone(Uint8Array.of(3, 3));
+    expect(written()).toEqual([Uint8Array.of(1, 1), Uint8Array.of(3, 3)]);
+
+    // and back
+    alice.member.take();
+    expect(alice.last()?.microphone).toBe("yours");
+    expect(bob.last()?.microphone).toBe("taken");
+  });
+
   test("a stream that ends while the nodes are still there is opened again", () => {
     const { session, graph, listen, runTimer } = setup();
     session.start();

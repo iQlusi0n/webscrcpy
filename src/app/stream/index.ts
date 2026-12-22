@@ -9,6 +9,7 @@ import { KeyAction, type VideoCodec } from "@common/scrcpy.ts";
 import { isSerial, VIDEO_CODECS } from "@common/validate.ts";
 import { AudioPlayer } from "./audio.ts";
 import { CallAudio } from "./callAudio.ts";
+import { CallPanel } from "./callPanel.ts";
 import { FALLBACK_CODEC, probeDecodeSupport, selectCodec } from "./codec.ts";
 import { expandNotificationPanel, injectKeycode, resetVideo, rotateDevice } from "./control.ts";
 import { buildStreamUrl, Demuxer, type StreamEnd } from "./demuxer.ts";
@@ -116,6 +117,10 @@ class StreamSession implements StreamHandle {
   private readonly clipboard: ClipboardSync;
   private readonly dropPush: DropPush;
   private readonly callAudio: CallAudio | null;
+  private readonly callPanel: CallPanel;
+  private readonly onDevicesChanged = (): void => {
+    if (this.callPanel.open) void this.showCallDevices(true);
+  };
 
   private demuxer: Demuxer | null = null;
   private url: string | null = null;
@@ -169,7 +174,11 @@ class StreamSession implements StreamHandle {
     this.callNote.className = "stream-drop-toast stream-call-note";
     this.callNote.setAttribute("role", "status");
     this.callNote.hidden = true;
-    this.videoArea.append(this.stack, this.lockedBanner, this.decodeBanner, this.callNote);
+    this.callPanel = new CallPanel({
+      microphone: (id) => void this.callAudio?.setMicrophone(id),
+      speaker: (id) => void this.callAudio?.setSpeaker(id),
+    });
+    this.videoArea.append(this.stack, this.lockedBanner, this.decodeBanner, this.callNote, this.callPanel.element);
 
     const dpadDefault = opts.dpadMode ?? opts.deviceKind === "tv";
     this.toolbar = new Toolbar(
@@ -185,6 +194,8 @@ class StreamSession implements StreamHandle {
         toggle: (name, enabled) => this.onToggle(name, enabled),
         callAudio: (on) => void this.callAudio?.setOn(on),
         callMute: (muted) => this.callAudio?.setMuted(muted),
+        callTake: () => this.callAudio?.take(),
+        callDevices: (open) => void this.showCallDevices(open),
       },
     );
     this.root.append(this.toolbar.element, this.videoArea);
@@ -215,11 +226,19 @@ class StreamSession implements StreamHandle {
     this.clipboard = new ClipboardSync(send, this.videoArea);
     this.dropPush = new DropPush(this.serial, this.videoArea);
     this.callAudio = opts.bluetoothAddress
-      ? new CallAudio(opts.bluetoothAddress, (view) => {
-          this.toolbar.setCallAudio(view);
-          this.showCallNote(view.note);
-        })
+      ? new CallAudio(
+          opts.bluetoothAddress,
+          (view) => {
+            this.toolbar.setCallAudio(view);
+            this.showCallNote(view.note);
+            // the choice belongs to an open microphone
+            if (!view.on) void this.showCallDevices(false);
+          },
+          (level) => this.toolbar.setCallLevel(level),
+        )
       : null;
+    // a headset plugged in or pulled out while the choice is showing; no mediaDevices on an insecure origin
+    navigator.mediaDevices?.addEventListener("devicechange", this.onDevicesChanged);
     this.canvas.addEventListener("pointerdown", () => this.videoArea.focus({ preventScroll: true }));
     this.applyInputMode();
 
@@ -388,11 +407,21 @@ class StreamSession implements StreamHandle {
       }, CALL_NOTE_MS);
   }
 
+  private async showCallDevices(open: boolean): Promise<void> {
+    const devices = open ? await this.callAudio?.devices() : undefined;
+    // call audio may have gone off while the browser listed them
+    if (devices && this.callAudio?.view.on) this.callPanel.show(devices);
+    else this.callPanel.hide();
+    this.toolbar.setCallDevicesOpen(this.callPanel.open);
+  }
+
   /** Everything that must stop once the stream is over: media, input handlers, decoder, file drops. */
   private teardown(): void {
     this.teardownMedia();
     clearTimeout(this.callNoteTimer);
     this.callNote.hidden = true;
+    this.callPanel.hide();
+    navigator.mediaDevices?.removeEventListener("devicechange", this.onDevicesChanged);
     this.toolbar.destroy();
     this.touch.destroy();
     this.dpad.destroy();

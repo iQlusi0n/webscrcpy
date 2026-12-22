@@ -112,7 +112,7 @@ USB-first, so the container needs a path to the phone. `docker-compose.yml` show
 
 ## Call audio (optional)
 
-Talk and listen to the phone's calls from the browser. The host becomes the phone's Bluetooth hands-free headset, and a stream's toolbar gets a call-audio button and a mute button. You still dial, answer and hang up on the mirrored screen. Needs a Linux host with a Bluetooth adapter and PipeWire 1.4 or newer; the container image cannot do it.
+Talk and listen to the phone's calls from the browser. The host becomes the phone's Bluetooth hands-free headset, and a stream's toolbar gets a group of call buttons: answer, hang up, call audio (the headset), and while that is on, mute and a choice of microphone and speaker. You dial on the mirrored screen. Needs a Linux host with a Bluetooth adapter and PipeWire 1.4 or newer; the container image cannot do it.
 
 1. `sudo apt install pipewire wireplumber libspa-0.2-bluetooth`, then pair the phone with the host once (`bluetoothctl`: `scan on`, `pair`, `trust`).
 2. Copy `contrib/wireplumber/50-webscrcpy-handsfree.conf` to `~/.config/wireplumber/wireplumber.conf.d/` of the user the server runs as and restart WirePlumber. A server under the system unit needs a PipeWire session for its user as well: `contrib/systemd/call-audio.conf` lists the steps.
@@ -123,8 +123,11 @@ What to know before switching it on:
 - **The phone sends every call to the host** while the two are connected over Bluetooth, whether or not a browser is listening. To take a call on the phone itself, pick another audio route on its call screen.
 - The WirePlumber file is not optional. Without its last rule the host plays the far end on its own output and feeds its own input into the call, and a host without a sound card sends the caller's voice straight back to them.
 - Call audio has no protection of its own yet: whoever can open the page can hear and speak in a call. Set a password.
-- One browser talks at a time; others can listen. The button shows red while your microphone is in a call.
-- Sound takes about a third of a second to get from the browser into the call (measured from a laptop on Wi-Fi to the phone's side of the call). With loudspeakers the browser's echo cancellation has to keep the caller from hearing themselves, which was not tried; use a headset if they do.
+- The headset button pulses while a call is up and no browser has taken its audio; it shows red while your microphone is in the call, and the bar under the mute button is your microphone's level.
+- One browser talks at a time; others can listen, and take the microphone with the button that replaces mute for them.
+- Hang up is greyed out when no call is up: without one, Android takes that key for "sleep". Answer with nothing ringing opens the dialler.
+- Each direction is 64 kbit/s of audio (G.722); it was 256.
+- Sound takes about a quarter of a second to get from the browser into the call, more than half of it in Bluetooth and the phone. With loudspeakers the browser's echo cancellation has to keep the caller from hearing themselves, which was not tried; use a headset if they do.
 
 ## Features
 

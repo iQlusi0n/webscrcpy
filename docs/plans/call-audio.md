@@ -1,8 +1,8 @@
 # Call audio: plan and record
 
-**Status: built on branch `feature/call-audio`, milestones 0 to 5 done.** What is still open is in section 7. How to set it up is in the README; how it works now is in `ARCHITECTURE.md` section 3.
+**Status: built on branch `feature/call-audio`, milestones 0 to 7 done.** What is still open is in section 7. How to set it up is in the README; how it works now is in `ARCHITECTURE.md` section 3.
 
-Use the browser's microphone and speakers for the phone's calls: the host becomes the phone's Bluetooth hands-free headset, and webscrcpy carries the call audio between that link and the page. Dialling and answering stay on the mirrored screen.
+Use the browser's microphone and speakers for the phone's calls: the host becomes the phone's Bluetooth hands-free headset, and webscrcpy carries the call audio between that link and the page. Dialling stays on the mirrored screen.
 
 ## 1. Scope
 
@@ -11,12 +11,13 @@ In:
 - Two-way call audio between one browser tab and the phone paired with the host, 16 kHz mono.
 - A toolbar button for it and a mute button beside it.
 - Linux hosts with PipeWire 1.4 or newer.
+- Added in milestone 7: answer and hang-up buttons, the microphone changing hands between browsers, a choice of microphone and speaker, a level meter, a sign that a call is up, compressed audio.
 
 Out, for this version:
 
-- Everything in section 8 (call control, caller display, and the rest).
+- Everything in section 8 (caller display, call state, and the rest).
 - Access protection of its own (decision 3).
-- Opus on the wire, WebRTC, several talkers at once.
+- WebRTC, several talkers at once.
 - The container image (it cannot reach the host's Bluetooth or PipeWire without extra mounts).
 - Acting as a microphone for apps that record outside a call; Android does not route those to a headset.
 
@@ -26,7 +27,8 @@ Out, for this version:
 2. **One process.** Asked for on the main thread; built in a worker thread of the same process, because the main thread could not serve PipeWire on time (section 4).
 3. **Access protection is deferred.** The feature is opt-in (`CALL_AUDIO=1`) and then as open as the rest of the server.
 4. **Minimum PipeWire 1.4.** Older versions are refused with a message.
-5. **Audio plus a mute button**, with call control left to the mirrored screen.
+5. **Audio plus a mute button**, with call control left to the mirrored screen. Milestone 7 added answer and hang up as the phone's own keys; everything that needs the hands-free link's commands is still out.
+6. **G.722, not Opus, on the wire.** Opus needs a library on the server: libopus through a second `bun:ffi` binding, or a WebAssembly build as a dependency. D3 allows neither. G.722 is about 250 lines of integer arithmetic that both ends share; it gives 64 kbit/s where Opus would give about 24, a quarter of the 256 there were.
 
 ## 3. Design as built
 
@@ -49,8 +51,9 @@ flowchart LR
 - **Binding** (`pipewire.ts`): loads `libpipewire-0.3.so.0` when the feature is enabled, watches the registry, opens one capture and one playback stream on the phone's nodes, and pumps PipeWire's loop from its own thread. The format parameter and every struct are written by hand; the format bytes are pinned against C output in a unit test.
 - **Worker** (`graphWorker.ts`, `workerGraph.ts`): the binding's thread and its proxy. The session sees one interface (`graph.ts`) and is tested against a fake of it.
 - **Session** (`session.ts`): pairs the phone's source and sink by Bluetooth address, opens the streams while both exist, reconnects when the daemon goes away, lets the first socket that talks hold the microphone.
-- **Endpoint** (`index.ts`, `protocol.ts`): `/ws/call-audio`, status as JSON, audio as binary frames of 16 kHz mono S16 behind one kind byte. It belongs to the host, not to a stream.
-- **Page** (`callAudio.ts`, `callAudioWorklet.ts`, `callDsp.ts`): the audio context runs at the sound card's rate and a resampler of our own converts, because Firefox refuses to connect a microphone to a context of another rate. The microphone is opened only on the button.
+- **Endpoint** (`index.ts`, `protocol.ts`): `/ws/call-audio`, status as JSON, audio as binary frames of 16 kHz mono behind one kind byte: G.722 (`common/g722.ts`) between server and page, S16 for scripts. It belongs to the host, not to a stream.
+- **Page** (`callAudio.ts`, `callAudioWorklet.ts`, `callDsp.ts`, `callPanel.ts`): the audio context runs at the sound card's rate and a resampler of our own converts, because Firefox refuses to connect a microphone to a context of another rate. The microphone is opened only on the button.
+- **Queues** (`common/playout.ts`): one rule for how much audio waits, used by the server's microphone queue and the page's far-end queue.
 - **Host** (`contrib/wireplumber/`, `contrib/systemd/call-audio.conf`): hands-free role only, no seat needed, reconnect to the phone, and no automatic links for the phone's nodes.
 
 ## 4. What changed on the way
@@ -68,6 +71,9 @@ flowchart LR
 | Memory is alive while a call reads it | Strings and a format block that were only pointed at from another block had no reference left by the time of the call. Not seen to fail | Parked in a module-level list, or held by the stream, until the call has returned |
 | A library that is too old is reported and retried | Every retry opened the library again and left its compiled bindings behind, about 23 KiB per six functions | The verdict is remembered; the library is opened once |
 | The streams end with their nodes | They were only ever opened when none was open: a second phone, or a node replaced under its old name, was not followed | The session remembers the node ids the streams were opened for and moves them when the pair changes |
+| 80 ms of buffering each way, fixed | Too much on a quiet link and nothing to learn from on a busy one. A first try that started at 20 ms ran dry once in a 20 s call through the Pi | A cushion that follows what it sees (`Playout`): starts at 40 ms, grows by half when the queue runs dry while audio keeps coming, shrinks by an eighth after 20 calm seconds, 10 to 200 ms. A pause on purpose (mute) is not counted as lateness |
+| Opus on the wire, later | Needs a native library or WebAssembly on the server (decision 6) | G.722 in TypeScript on both ends; bit-exact with FFmpeg's encoder and decoder on a test signal |
+| Hang up is the ENDCALL key | With no call, Android takes that key for "sleep" (`mWakefulness=Asleep` on the emulator), which locks a phone with a PIN | The button is enabled only while the link carries a call's audio |
 | The tooltip says why call audio is off | A touch screen has no tooltip, and a refused microphone showed nothing else; a microphone unplugged mid-call left the button red and the call's microphone taken | A note over the picture for five seconds; a track that ends switches call audio off and gives the microphone back |
 
 ## 5. Milestones and what their checks showed
@@ -81,6 +87,7 @@ flowchart LR
 | 4 | Real host and calls (Raspberry Pi 5, Pixel 8a, five calls to voicemail) | Under the service user's lingering PipeWire session and the systemd unit's sandbox. All 24 test bursts sent as the microphone arrived in a tap of the phone's uplink, 300 ms long and 1 s apart as sent; the far end arrived gap-free (39.6 s of audio in 39.5 s); with the shipped WirePlumber file the uplink between bursts was at -100 dBFS (-16 dBFS before the rule); after a reboot of the host the server, its PipeWire session and the phone's Bluetooth connection were all up when checked 65 s after boot, and the next call worked with Chrome as the microphone, muting included. From sending a burst to the tap delivering it: 269 to 341 ms, median 311 ms, over Wi-Fi and an SSH tunnel and including the tap's own delay |
 | 5 | Docs, smoke step, CI | README and architecture updated; `bun run smoke` has a `callaudio` step that is skipped where the feature is off; CI and the release workflow start the binary with `CALL_AUDIO=1` and fail if the worker did not load |
 | 6 | Review of the whole (the last six rows of section 4) | Loopback: 6 s of a counting signal back without a break, 107 ms after it was written; 3 callbacks left after 200 stream pairs, where each pair used to leave four more; through the server 109 ms socket to socket, and again after the fake phone's nodes were replaced. Chrome 159: 15 checks of the page (on, mute, a microphone taken away, a refusal, a second talker, an unanswered prompt); Firefox 162: on, mute, off. One more call to voicemail through the Pi: 27 of 27 sounds in the uplink, 202–204 ms long as sent 200, 296–299 ms after they were sent |
+| 7 | Loopback check in the repository and in CI; shorter delay; a sign that a call is up; microphone handover; answer and hang up; G.722; device choice and level meter | `bun run loopback`: 9 checks, also in a bare Debian 13 container. Delay socket to socket through the loopback: 109 ms before, 85 to 96 ms at the start of a call now and 68 to 70 ms after a calm minute and a half; one minute with all 22 cores busy cost 1 of 75 tones in the worst half minute and raised the delay to about 125 ms, which was back at 86 ms a minute after the load ended and at 68 to 75 ms after two. From a scripted microphone to the output of Chrome's audio context: 190 to 194 ms before, 147 ms now, 125 ms once the page's cushion had settled. Chrome 159: 26 checks of the page (buttons, pulse and note, both directions in G.722, mute and meter, device panel, a second browser taking the microphone, answer and hang up against a call made by the emulator's modem); Firefox 162: the same without the speaker choice and the call keys, 23 checks. `bun run smoke` 17/17 on the emulator. One call to voicemail through the Pi with the final build: 25 of 25 tones in the uplink, each 100 ms long as sent, 238 ms after they were spoken (222 to 272), which is 218 ms after their frame was sent where milestone 6 measured 296 to 299; no dry queue logged; Chrome as the microphone reached the uplink; the toolbar's hang-up button ended the call 18 s in (call state 2 to 0, the call's audio gone 2.7 s after the click) |
 
 ## 6. Risks as they stand
 
@@ -91,13 +98,18 @@ flowchart LR
 | Privacy | Opt-in on the server; microphone only on the button; red while live; mute; one talker. No password requirement (decision 3) |
 | Echo with loudspeakers | Echo cancellation is requested from the browser; not tried with a real room |
 | Struct layouts typed by hand | For PipeWire 1.4 on 64-bit little-endian. Versions below 1.4 are refused; a later version that changes a layout would not be noticed |
-| Delay | About 80 ms of buffering each way on top of Bluetooth and the network; only the microphone direction was measured |
+| Delay | 10 to 200 ms of cushion each way, 40 to start with, on top of Bluetooth and the network. The microphone direction is about 240 ms on a real call; the other direction was measured only through the loopback |
+| A gap when the link turns bad | The cushion grows only after the queue has run dry, so the first late delivery of a call is heard as a gap of some tens of milliseconds. The server logs how often that happened when the call ends |
+| Hanging up at the moment the other side does | The key then arrives with no call and the phone goes to sleep. The window is the time the link takes to drop the call's audio, 2 to 3 s on the Pixel |
 
 ## 7. Open
 
 - A person on both ends: every check used test signals.
 - Incoming calls, calls longer than a voicemail greeting (it hangs up after about 55 s), VoIP apps.
-- The delay from the far end to the browser.
+- The delay from the far end to the browser on a real call; through the loopback it is measured.
+- Answering an incoming call with the button on a real phone (it was a call made by the emulator's modem), and whether the hang-up button is enabled while a real phone rings: that depends on the phone opening the call's audio for its ringtone.
+- The cushion on a link worse than a LAN: a phone's data connection, a busy Wi-Fi.
+- How G.722 sounds to a person; it was checked with tones and against FFmpeg.
 - Whether the link comes back when the phone leaves and returns, as opposed to the host rebooting.
 - Firefox by hand; it was driven headless.
 - A password requirement for the feature.
@@ -110,9 +122,9 @@ None of this is tested or designed.
 | Addition | What it needs |
 |---|---|
 | A password requirement for call audio | Refuse to enable the feature while no password is set |
-| Answer, reject, hang up, dial, keypad tones | The hands-free link carries these commands. PipeWire 1.4 exposes them on a D-Bus telephony interface, so the server needs a D-Bus client |
+| Reject, dial, keypad tones; answer and hang up that know the call's state | The hands-free link carries these commands. PipeWire 1.4 exposes them on a D-Bus telephony interface, so the server needs a D-Bus client. Answer and hang up exist as the phone's keys (milestone 7) |
 | Incoming-call banner with the caller's number, call state (ringing, active, held) | The same D-Bus interface, plus a status channel to every open page |
 | Phone signal and battery in the page | Reported over the same link; adb already gives battery |
-| Opus on the wire | Cuts about 256 kbit/s each way to about 24; matters only off the LAN |
+| Opus on the wire | From 64 kbit/s each way to about 24, if decision 6 is revisited |
 | VoIP apps (WhatsApp, Signal) | Nothing to build if Android routes them to the headset like a normal call; unknown until tried |
 | Several phones on one host | One hands-free link per phone and a way to tell them apart; untested whether one adapter holds two |

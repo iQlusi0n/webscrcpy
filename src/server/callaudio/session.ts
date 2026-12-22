@@ -6,7 +6,7 @@
  */
 import { CALL_AUDIO_RATE } from "@common/protocol.ts";
 import type { Logger } from "../app.ts";
-import type { CaptureStream, Graph, GraphConnector, GraphObject, PlaybackStream } from "./graph.ts";
+import type { CaptureStream, Graph, GraphConnector, GraphObject, PlaybackStats, PlaybackStream } from "./graph.ts";
 
 /** Reconnect delays after the audio daemon could not be reached or went away; the last one repeats. */
 const RECONNECT_MS = [1_000, 2_000, 5_000, 10_000];
@@ -36,7 +36,9 @@ export interface CallAudioListener {
 export interface CallAudioMember {
   join(): void;
   leave(): void;
-  /** mono S16LE at CALL_AUDIO_RATE; ignored unless joined and holding (or able to take) the microphone */
+  /** Become the one who talks, whoever is; only while joined. */
+  take(): void;
+  /** mono S16LE at CALL_AUDIO_RATE; ignored unless joined and holding the microphone, or nobody is */
   microphone(pcm: Uint8Array): void;
   close(): void;
 }
@@ -100,6 +102,8 @@ export class CallAudioSession {
   private playback: PlaybackStream | undefined;
   /** the nodes the open streams were made for */
   private streamPair: NodePair | undefined;
+  /** the microphone queue's last report in this call */
+  private microphoneStats: PlaybackStats | undefined;
   private unavailable: string | undefined = CONNECTING;
   private attempt = 0;
   private cancelReconnect: (() => void) | undefined;
@@ -139,6 +143,11 @@ export class CallAudioSession {
         member.joined = true;
       },
       leave,
+      take: () => {
+        if (!member.joined || this.talker === member) return;
+        this.talker = member;
+        this.announce();
+      },
       microphone: (pcm) => {
         if (!member.joined) return;
         if (!this.talker) {
@@ -292,6 +301,9 @@ export class CallAudioSession {
         rate: CALL_AUDIO_RATE,
         name: "webscrcpy-call-microphone",
         onEnd,
+        onStats: (stats) => {
+          this.microphoneStats = stats;
+        },
       });
     } catch (error) {
       this.deps.log.warn(`could not open the call audio: ${error instanceof Error ? error.message : String(error)}`);
@@ -310,6 +322,13 @@ export class CallAudioSession {
   }
 
   private closeStreams(): void {
+    const stats = this.microphoneStats;
+    // how the call's microphone fared, for whoever reads the log after "it sounded choppy"
+    if (stats && (stats.underruns > 0 || stats.droppedMs > 0))
+      this.deps.log.info(
+        `microphone queue: ran dry ${String(stats.underruns)} times, dropped ${String(stats.droppedMs)} ms, kept ${String(stats.cushionMs)} ms waiting`,
+      );
+    this.microphoneStats = undefined;
     this.capture?.close();
     this.playback?.close();
     this.capture = undefined;

@@ -4,6 +4,7 @@
  * and the context cannot simply be opened at the call's rate (Firefox refuses to connect a
  * microphone to a context of another rate). Pure: no Web Audio in here.
  */
+import { Playout, type PlayoutLimits } from "@common/playout.ts";
 
 /** Zero crossings of the sinc kept on each side: stopband around -70 dB with the window below. */
 const ZERO_CROSSINGS = 12;
@@ -91,21 +92,22 @@ export class Resampler {
 
 /**
  * Samples waiting to be played: the far end arrives over a network in bursts while the sound
- * card asks for a steady trickle. Playing starts once `prime` samples wait and starts over after
- * running dry; more than `limit` waiting means we fell behind, and the oldest are skipped so
- * the delay does not stay.
+ * card asks for a steady trickle. How much is kept waiting, when playing starts and what is
+ * skipped is Playout's business (common/playout.ts); more than `limit` waiting means the reader
+ * stalled, and everything above the cushion is skipped so the delay does not stay.
  */
 export class PlayoutQueue {
   private readonly ring: Float32Array;
   private readIndex = 0;
   private count = 0;
-  private primed = false;
+  private readonly playout: Playout;
 
   constructor(
-    private readonly prime: number,
+    limits: PlayoutLimits,
     private readonly limit: number,
   ) {
     this.ring = new Float32Array(limit * 2);
+    this.playout = new Playout(limits);
   }
 
   get size(): number {
@@ -113,40 +115,32 @@ export class PlayoutQueue {
   }
 
   push(samples: Float32Array): void {
+    this.discard(this.playout.pushing(this.count));
     const capacity = this.ring.length;
-    // more than fits at all: only the newest part can ever be played
-    const source = samples.length > capacity ? samples.subarray(samples.length - capacity) : samples;
+    // more than the limit at once: only the newest part can ever be played, and the ring has room for no more
+    const source = samples.length > this.limit ? samples.subarray(samples.length - this.limit) : samples;
     let writeIndex = (this.readIndex + this.count) % capacity;
     for (let i = 0; i < source.length; i++) {
       this.ring[writeIndex] = source[i] ?? 0;
       writeIndex = writeIndex + 1 === capacity ? 0 : writeIndex + 1;
     }
     this.count += source.length;
-    if (this.count > this.limit) this.discard(this.count - this.prime);
+    if (this.count > this.limit) this.discard(this.count - Math.min(this.playout.cushion, this.limit));
   }
 
   /** Fills `out`; silence where nothing is ready. */
   pull(out: Float32Array): void {
-    if (!this.primed) {
-      if (this.count < this.prime || this.count === 0) {
-        out.fill(0);
-        return;
-      }
-      this.primed = true;
-    }
-    const available = Math.min(out.length, this.count);
+    const supply = this.playout.take(out.length, this.count);
     const capacity = this.ring.length;
     let readIndex = this.readIndex;
-    for (let i = 0; i < available; i++) {
+    for (let i = 0; i < supply; i++) {
       out[i] = this.ring[readIndex] ?? 0;
       readIndex = readIndex + 1 === capacity ? 0 : readIndex + 1;
     }
     this.readIndex = readIndex;
-    this.count -= available;
-    if (available < out.length) {
-      out.fill(0, available);
-      this.primed = false;
-    }
+    this.count -= supply;
+    if (supply < out.length) out.fill(0, supply);
+    else this.discard(this.playout.settle(supply, this.count));
   }
 
   private discard(samples: number): void {

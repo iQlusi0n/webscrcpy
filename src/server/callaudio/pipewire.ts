@@ -15,6 +15,7 @@
  * Nothing may destroy a PipeWire object from inside a callback; `defer()` runs it after the pump.
  */
 import { CString, dlopen, JSCallback, type Library, type Pointer, ptr, read, toArrayBuffer } from "bun:ffi";
+import { playoutLimits } from "@common/playout.ts";
 import {
   BYTES_PER_SAMPLE,
   type CaptureOptions,
@@ -24,6 +25,7 @@ import {
   type GraphObject,
   monoS16FormatPod,
   PcmQueue,
+  type PlaybackOptions,
   type PlaybackStream,
   type StreamOptions,
 } from "./graph.ts";
@@ -43,9 +45,9 @@ const PUMP_MAX_ROUNDS = 8;
 
 /** What a playback stream asks for when PipeWire does not say how much it wants. */
 const DEFAULT_QUANTUM_MS = 20;
-/** With more than this queued the queue falls back to the smaller amount, which is also what playing waits for (see PcmQueue). */
+/** With more than this queued the reader has stalled, and the queue falls back to its cushion (see PcmQueue). */
 const PLAYBACK_QUEUE_MS = 240;
-const PLAYBACK_PRIME_MS = 80;
+const PLAYBACK_STATS_EVERY_MS = 5_000;
 
 // pipewire/stream.h, pipewire/core.h, pipewire/port.h
 const PW_VERSION_STREAM_EVENTS = 2;
@@ -302,10 +304,11 @@ class PipeWireGraph implements Graph {
     return { close: () => this.closeStream(stream) };
   }
 
-  playback(options: StreamOptions): PlaybackStream {
+  playback(options: PlaybackOptions): PlaybackStream {
     const lib = this.lib;
     const bytesPerMs = (options.rate * BYTES_PER_SAMPLE) / 1000;
-    const queue = new PcmQueue(PLAYBACK_QUEUE_MS * bytesPerMs, PLAYBACK_PRIME_MS * bytesPerMs);
+    const queue = new PcmQueue(PLAYBACK_QUEUE_MS * bytesPerMs, playoutLimits(options.rate * BYTES_PER_SAMPLE));
+    let statsAt = performance.now();
     const stream = this.openStream(options, PW_DIRECTION_OUTPUT, (handle) => {
       const buffer = lib.pw_stream_dequeue_buffer(handle);
       if (buffer === null) return;
@@ -321,6 +324,14 @@ class PipeWireGraph implements Graph {
         chunk.setInt32(SPA_CHUNK.stride, BYTES_PER_SAMPLE, true);
       }
       lib.pw_stream_queue_buffer(handle, buffer);
+      const now = performance.now();
+      if (now - statsAt < PLAYBACK_STATS_EVERY_MS) return;
+      statsAt = now;
+      options.onStats?.({
+        underruns: queue.underruns,
+        droppedMs: Math.round(queue.dropped / bytesPerMs),
+        cushionMs: Math.round(queue.cushion / bytesPerMs),
+      });
     });
     return {
       // Not before the sink takes audio: what waited while the link came up would be heard late for the rest of the call.

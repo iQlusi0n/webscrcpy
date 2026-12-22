@@ -12,6 +12,8 @@ import type {
   GraphConnector,
   GraphListener,
   GraphObject,
+  PlaybackOptions,
+  PlaybackStats,
   PlaybackStream,
   StreamOptions,
 } from "./graph.ts";
@@ -31,6 +33,7 @@ export type GraphEvent =
   | { event: "removed"; graph: number; id: number }
   | { event: "lost"; graph: number; reason: string }
   | { event: "pcm"; stream: number; pcm: Uint8Array }
+  | { event: "stats"; stream: number; stats: PlaybackStats }
   | { event: "end"; stream: number; reason: string };
 
 /**
@@ -43,6 +46,7 @@ const WORKER_ENTRY =
 
 interface StreamEnd {
   onPcm?(pcm: Uint8Array): void;
+  onStats?(stats: PlaybackStats): void;
   onEnd(reason: string): void;
 }
 
@@ -85,8 +89,11 @@ class GraphWorker {
         const id = stream("capture", options, { onPcm: options.onPcm, onEnd: options.onEnd });
         return { close: () => closeStream(id) };
       },
-      playback: (options: StreamOptions): PlaybackStream => {
-        const id = stream("playback", options, { onEnd: options.onEnd });
+      playback: (options: PlaybackOptions): PlaybackStream => {
+        const id = stream("playback", options, {
+          onEnd: options.onEnd,
+          ...(options.onStats ? { onStats: options.onStats } : {}),
+        });
         return {
           write: (pcm) => {
             if (this.streams.has(id)) this.worker.postMessage({ op: "write", stream: id, pcm }, [pcm.buffer]);
@@ -107,6 +114,10 @@ class GraphWorker {
   private onEvent(event: GraphEvent): void {
     if (event.event === "pcm") {
       this.streams.get(event.stream)?.onPcm?.(event.pcm);
+      return;
+    }
+    if (event.event === "stats") {
+      this.streams.get(event.stream)?.onStats?.(event.stats);
       return;
     }
     if (event.event === "end") {

@@ -1,9 +1,10 @@
 /**
  * Call audio (protocol.ts, /ws/call-audio): this page as the microphone and earpiece of the
  * call the host's Bluetooth hands-free link carries. The socket is open for as long as the
- * stream view is, to know whether the link is this device's; the microphone is opened only
- * when the user switches call audio on.
+ * stream view is, to know whether the link is this device's and whether a call is up; the
+ * microphone is opened only when the user switches call audio on.
  */
+import { G722Encoder } from "@common/g722.ts";
 import { type CallAudioClientMessage, CallAudioFrame, type CallAudioStatus } from "@common/protocol.ts";
 
 /** Written next to the page's bundle by scripts/build-web.ts from callAudioWorklet.ts. */
@@ -11,25 +12,85 @@ export const CALL_AUDIO_WORKLET_FILE = "callAudioWorklet.js";
 
 const RECONNECT_MS = 5000;
 const FRAME_HEADER_BYTES = 1;
+/** The level meter's range: a peak this far below full scale, or lower, shows as nothing. */
+const METER_RANGE_DB = 50;
+
+const MICROPHONE_STORAGE_KEY = "webscrcpy.call.microphone";
+const SPEAKER_STORAGE_KEY = "webscrcpy.call.speaker";
 
 export interface CallAudioView {
   /** the host can carry this device's calls, as far as it knows: show the controls */
   offered: boolean;
+  /** a call's audio is up on this device's link right now */
+  call: boolean;
   /** this page is the call's microphone and earpiece */
   on: boolean;
   muted: boolean;
+  /** another browser is the one talking in the call; this one hears it and can take over */
+  taken: boolean;
   /** the microphone is open and a call hears it */
   live: boolean;
   /** what the user should know right now; empty when there is nothing to say */
   note: string;
 }
 
+export interface CallAudioDevice {
+  id: string;
+  label: string;
+}
+
+/** What there is to choose from, and what is chosen; the id "" is the system's default. */
+export interface CallAudioDevices {
+  microphones: CallAudioDevice[];
+  /** empty where the browser cannot send a page's audio to an output of its choice */
+  speakers: CallAudioDevice[];
+  microphone: string;
+  speaker: string;
+}
+
+/** AudioContext.setSinkId: Chromium has it, TypeScript's DOM library does not describe it yet. */
+interface OutputChoice {
+  setSinkId?(id: string): Promise<void>;
+}
+
 interface AudioPath {
   context: AudioContext;
   media: MediaStream;
   ear: AudioWorkletNode;
-  /** The microphone's side of the graph. Referenced for as long as the path is: browsers have collected a source node that only the graph still held, and its audio stopped with it. */
-  microphone: AudioNode[];
+  /** the node the microphone is connected to: makes the frames */
+  framer: AudioWorkletNode;
+  /** The microphone's source in the graph. Referenced for as long as it is in use: browsers have collected a source node that only the graph still held, and its audio stopped with it. */
+  source: MediaStreamAudioSourceNode;
+  /** kept for the same reason */
+  sink: GainNode;
+}
+
+function stored(key: string): string {
+  try {
+    return localStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function store(key: string, value: string): void {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch {
+    // storage is off: the choice lasts for this page
+  }
+}
+
+/** A device chosen earlier is preferred, not required: one that was unplugged since must not keep the call silent. */
+function microphoneConstraints(deviceId: string): MediaTrackConstraints {
+  return {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: 1,
+    ...(deviceId ? { deviceId: { ideal: deviceId } } : {}),
+  };
 }
 
 export class CallAudio {
@@ -45,28 +106,38 @@ export class CallAudio {
   private retry: number | undefined;
   /** bumped by every switch-on and switch-off, so a slow switch-on can tell it was overtaken */
   private generation = 0;
+  /** packs the microphone; a new one with every join, as the server's decoder is */
+  private encoder = new G722Encoder();
+  private microphoneId = stored(MICROPHONE_STORAGE_KEY);
+  private speakerId = stored(SPEAKER_STORAGE_KEY);
 
   constructor(
     /** the device's Bluetooth address, as CallAudioStatus.link reports it */
     private readonly address: string,
     private readonly onView: (view: CallAudioView) => void,
+    /** the open microphone's level, 0 (nothing) to 1 (full scale) on a decibel scale; many times a second */
+    private readonly onLevel: (level: number) => void,
   ) {
     this.connect();
   }
 
   get view(): CallAudioView {
     const status = this.status;
-    const taken = status?.microphone === "taken";
-    let note = this.failure;
+    const call = status?.call === true && status.link === this.address;
     // only once the microphone is open: until then the browser's own prompt is what there is to read
     const ready = this.on && this.path !== null;
-    if (!note && ready && taken) note = "another browser holds the microphone; you can listen";
-    else if (!note && ready && !status?.call) note = "waiting for a call on the phone";
+    const taken = ready && status?.microphone === "taken";
+    let note = this.failure;
+    if (!note && taken) note = "another browser is talking in this call; you can listen, or take the microphone";
+    else if (!note && ready && !call) note = "waiting for a call on the phone";
+    else if (!note && !this.on && call) note = "a call is up: the headset button brings it to this computer";
     return {
       offered: this.offered,
+      call,
       on: this.on,
       muted: this.muted,
-      live: this.on && !this.muted && !taken && status?.call === true && this.path !== null,
+      taken,
+      live: ready && !this.muted && !taken && call,
       note,
     };
   }
@@ -100,29 +171,96 @@ export class CallAudio {
       return;
     }
     this.path = path;
-    // unplugged, or taken away in the browser's or the system's settings: stopping it ourselves does not come here
-    for (const track of path.media.getAudioTracks())
-      track.onended = () => {
-        if (this.path === path) this.switchOff("the microphone went away");
-      };
+    this.watchMicrophone(path);
     this.applyMute();
-    this.send({ type: "join" });
+    this.encoder = new G722Encoder();
+    this.send({ type: "join", codec: "g722" });
     this.publish();
   }
 
-  /** Also gives up the call's microphone on the server, which nobody else gets while this page holds it. */
+  /** Also gives up the call's microphone on the server, which this page holds until then. */
   private switchOff(failure: string): void {
     this.on = false;
     this.failure = failure;
     this.generation++;
     this.send({ type: "leave" });
     this.closePath();
+    this.onLevel(0);
     this.publish();
   }
 
   setMuted(muted: boolean): void {
     this.muted = muted;
     this.applyMute();
+    if (muted) this.onLevel(0);
+    this.publish();
+  }
+
+  /** Become the one who talks: whoever held the call's microphone hears and can take it back. */
+  take(): void {
+    this.send({ type: "take" });
+  }
+
+  /** The microphones and speakers to choose from. Their names are known only once the microphone has been allowed. */
+  async devices(): Promise<CallAudioDevices> {
+    const all = navigator.mediaDevices ? await navigator.mediaDevices.enumerateDevices() : [];
+    const of = (kind: MediaDeviceKind, word: string): CallAudioDevice[] =>
+      all
+        // the browser's own "default" entry stands for the same thing as our empty id
+        .filter((device) => device.kind === kind && device.deviceId !== "" && device.deviceId !== "default")
+        .map((device, index) => ({ id: device.deviceId, label: device.label || `${word} ${String(index + 1)}` }));
+    return {
+      microphones: of("audioinput", "Microphone"),
+      speakers: "setSinkId" in AudioContext.prototype ? of("audiooutput", "Speaker") : [],
+      microphone: this.microphoneId,
+      speaker: this.speakerId,
+    };
+  }
+
+  /** Remembered for the next call too; an open microphone is exchanged at once, without leaving the call. */
+  async setMicrophone(deviceId: string): Promise<void> {
+    this.microphoneId = deviceId;
+    store(MICROPHONE_STORAGE_KEY, deviceId);
+    const path = this.path;
+    if (!path) return;
+    let media: MediaStream;
+    try {
+      media = await navigator.mediaDevices.getUserMedia({ audio: microphoneConstraints(deviceId) });
+    } catch (error) {
+      this.failure = `microphone not available: ${error instanceof Error ? error.message : String(error)}`;
+      this.publish();
+      return;
+    }
+    if (this.path !== path) {
+      for (const track of media.getTracks()) track.stop();
+      return;
+    }
+    for (const track of path.media.getTracks()) {
+      // ours to stop: not the microphone going away
+      track.onended = null;
+      track.stop();
+    }
+    path.source.disconnect();
+    path.media = media;
+    path.source = path.context.createMediaStreamSource(media);
+    path.source.connect(path.framer);
+    this.watchMicrophone(path);
+    this.applyMute();
+    this.failure = "";
+    this.publish();
+  }
+
+  async setSpeaker(deviceId: string): Promise<void> {
+    this.speakerId = deviceId;
+    store(SPEAKER_STORAGE_KEY, deviceId);
+    const context: (AudioContext & OutputChoice) | undefined = this.path?.context;
+    if (!context?.setSinkId) return;
+    try {
+      await context.setSinkId(deviceId);
+      this.failure = "";
+    } catch (error) {
+      this.failure = `speaker not available: ${error instanceof Error ? error.message : String(error)}`;
+    }
     this.publish();
   }
 
@@ -146,11 +284,19 @@ export class CallAudio {
         this.onStatus(event.data);
         return;
       }
+      const ear = this.path?.ear;
+      if (!ear) return;
       const bytes = new Uint8Array(event.data);
-      if (bytes[0] !== CallAudioFrame.PCM || !this.path) return;
-      // sliced: Int16Array needs an even offset, and the frame's audio starts at 1
-      const pcm = new Int16Array(event.data.slice(FRAME_HEADER_BYTES, bytes.length - ((bytes.length - 1) % 2)));
-      this.path.ear.port.postMessage(pcm, [pcm.buffer]);
+      const kind = bytes[0];
+      // Every frame goes on, in order: the worklet's G.722 decoder must see all that the server packed.
+      if (kind === CallAudioFrame.G722) {
+        const packed = bytes.slice(FRAME_HEADER_BYTES);
+        ear.port.postMessage(packed, [packed.buffer]);
+      } else if (kind === CallAudioFrame.PCM) {
+        // sliced: Int16Array needs an even offset, and the frame's audio starts at 1
+        const pcm = new Int16Array(event.data.slice(FRAME_HEADER_BYTES, bytes.length - ((bytes.length - 1) % 2)));
+        ear.port.postMessage(pcm, [pcm.buffer]);
+      }
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
@@ -182,35 +328,35 @@ export class CallAudio {
   /** The context is made before the first await: some browsers start one only inside the click that asked for it. */
   private async openPath(): Promise<AudioPath> {
     if (!navigator.mediaDevices) throw new Error("this page is not a secure origin");
-    const context = new AudioContext({ latencyHint: "interactive" });
+    const context: AudioContext & OutputChoice = new AudioContext({ latencyHint: "interactive" });
     this.opening = context;
     let media: MediaStream | undefined;
     try {
-      media = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-      });
+      media = await navigator.mediaDevices.getUserMedia({ audio: microphoneConstraints(this.microphoneId) });
+      // a speaker chosen earlier that is gone now: the default one plays
+      if (this.speakerId && context.setSinkId) await context.setSinkId(this.speakerId).catch(() => undefined);
       await context.audioWorklet.addModule(`/${CALL_AUDIO_WORKLET_FILE}`);
       await context.resume();
-      const microphone = new AudioWorkletNode(context, "call-microphone", {
+      const framer = new AudioWorkletNode(context, "call-microphone", {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         channelCount: 1,
         channelCountMode: "explicit",
       });
-      microphone.port.onmessage = (event: MessageEvent<Int16Array>) => this.onMicrophoneFrame(event.data);
+      framer.port.onmessage = (event: MessageEvent<Int16Array>) => this.onMicrophoneFrame(event.data);
       const source = context.createMediaStreamSource(media);
-      source.connect(microphone);
+      source.connect(framer);
       // A node is only run while it leads to the output; this one writes nothing there.
       const sink = context.createGain();
       sink.gain.value = 0;
-      microphone.connect(sink).connect(context.destination);
+      framer.connect(sink).connect(context.destination);
       const ear = new AudioWorkletNode(context, "call-ear", {
         numberOfInputs: 0,
         numberOfOutputs: 1,
         outputChannelCount: [1],
       });
       ear.connect(context.destination);
-      return { context, media, ear, microphone: [source, microphone, sink] };
+      return { context, media, ear, framer, source, sink };
     } catch (error) {
       closeAudioPath({ context, media });
       throw error;
@@ -219,15 +365,30 @@ export class CallAudio {
     }
   }
 
+  /** Unplugged, or taken away in the browser's or the system's settings; stopping a track ourselves does not come here. */
+  private watchMicrophone(path: AudioPath): void {
+    const media = path.media;
+    for (const track of media.getAudioTracks())
+      track.onended = () => {
+        if (this.path === path && path.media === media) this.switchOff("the microphone went away");
+      };
+  }
+
   private onMicrophoneFrame(frame: Int16Array): void {
     const ws = this.ws;
     const status = this.status;
-    if (this.muted || !this.on || status?.call !== true || ws?.readyState !== WebSocket.OPEN) return;
-    // the server would drop it: the microphone is somebody else's until they leave
+    if (this.muted || !this.on) return;
+    let peak = 0;
+    for (let i = 0; i < frame.length; i++) peak = Math.max(peak, Math.abs(frame[i] ?? 0));
+    this.onLevel(peak > 0 ? Math.max(0, 1 + (20 * Math.log10(peak / 32768)) / METER_RANGE_DB) : 0);
+    if (status?.call !== true || ws?.readyState !== WebSocket.OPEN) return;
+    // the server would drop it: the microphone is somebody else's until they leave or we take it
     if (status.microphone === "taken") return;
-    const out = new Uint8Array(FRAME_HEADER_BYTES + frame.byteLength);
-    out[0] = CallAudioFrame.PCM;
-    out.set(new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength), FRAME_HEADER_BYTES);
+    // Packed only when sent: the server's decoder follows this encoder byte for byte.
+    const packed = this.encoder.encode(frame);
+    const out = new Uint8Array(FRAME_HEADER_BYTES + packed.length);
+    out[0] = CallAudioFrame.G722;
+    out.set(packed, FRAME_HEADER_BYTES);
     ws.send(out);
   }
 

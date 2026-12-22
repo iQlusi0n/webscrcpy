@@ -190,17 +190,23 @@ export const FILES_PUSH_WINDOW = 4 * 1024 * 1024;
  * Every socket gets a CallAudioStatus on open and on every change. Audio flows only between
  * `join` and `leave`: the far end arrives as binary frames, and the binary frames this socket
  * sends are the microphone. One socket talks at a time: the first joined socket to send a
- * frame holds the microphone until it leaves or closes, and frames from the others are dropped.
- * Sending nothing is how to mute; the call hears silence meanwhile.
+ * frame holds the microphone until it leaves, closes, or another joined socket sends `take`;
+ * frames from the others are dropped. Sending nothing is how to mute; the call hears silence
+ * meanwhile.
  *
- * A binary frame is one CallAudioFrame byte, then mono S16LE at CALL_AUDIO_RATE.
+ * A binary frame is one CallAudioFrame byte, then mono audio at CALL_AUDIO_RATE: S16LE samples
+ * (PCM), or G.722 at 64 kbit/s (common/g722.ts), a quarter of the size. `join` names the form
+ * the far end is sent in; the microphone may come in either, frame by frame. G.722 carries state
+ * from byte to byte: each direction starts from a fresh coder at every `join`, and the sender of
+ * a direction packs exactly the frames it sends, in order.
  */
 export const CALL_AUDIO_RATE = 16000;
 /** The microphone is sent in frames of this many samples (20 ms). The far end comes as it arrives. */
 export const CALL_AUDIO_FRAME_SAMPLES = 320;
 /** The server drops a microphone frame longer than this many samples. */
 export const CALL_AUDIO_MAX_FRAME_SAMPLES = 1920;
-export const CallAudioFrame = { PCM: 0 } as const;
+export const CallAudioFrame = { PCM: 0, G722: 1 } as const;
+export type CallAudioCodec = "pcm" | "g722";
 
 export interface CallAudioStatus {
   type: "status";
@@ -218,4 +224,9 @@ export interface CallAudioStatus {
   microphone: "free" | "yours" | "taken";
 }
 
-export type CallAudioClientMessage = { type: "join" } | { type: "leave" };
+export type CallAudioClientMessage =
+  /** `codec`: how to send the far end; S16LE when left out */
+  | { type: "join"; codec?: CallAudioCodec }
+  | { type: "leave" }
+  /** become the one who talks, whoever holds the microphone now; only while joined */
+  | { type: "take" };

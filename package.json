@@ -17,7 +17,8 @@
     "lint": "biome check .",
     "lint:fix": "biome check . --write",
     "check": "bun run lint && bun run typecheck && bun test",
-    "smoke": "bun run scripts/smoke-device.ts"
+    "smoke": "bun run scripts/smoke-device.ts",
+    "loopback": "bun run scripts/call-audio-loopback.ts"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

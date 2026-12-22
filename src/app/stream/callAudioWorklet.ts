@@ -4,8 +4,10 @@
  * the audio thread's global scope: nothing from the page exists here.
  *
  *   call-microphone  microphone in → mono S16 frames of CALL_AUDIO_FRAME_SAMPLES at CALL_AUDIO_RATE, posted to the page
- *   call-ear         S16 at CALL_AUDIO_RATE posted by the page → the speakers
+ *   call-ear         the far end at CALL_AUDIO_RATE posted by the page, S16 or G.722 → the speakers
  */
+import { G722Decoder } from "@common/g722.ts";
+import { playoutLimits } from "@common/playout.ts";
 import { CALL_AUDIO_FRAME_SAMPLES, CALL_AUDIO_RATE } from "@common/protocol.ts";
 import { floatToS16, PlayoutQueue, Resampler } from "./callDsp.ts";
 
@@ -16,8 +18,7 @@ declare class AudioWorkletProcessor {
 }
 declare function registerProcessor(name: string, processor: new () => AudioWorkletProcessor): void;
 
-/** The far end plays once this much is waiting, and skips ahead when more than the limit is. */
-const EAR_PRIME_SECONDS = 0.08;
+/** With more than this waiting the audio thread has stalled, and the far end skips ahead. */
 const EAR_LIMIT_SECONDS = 0.3;
 
 class CallMicrophone extends AudioWorkletProcessor {
@@ -46,15 +47,15 @@ class CallMicrophone extends AudioWorkletProcessor {
 
 class CallEar extends AudioWorkletProcessor {
   private readonly resampler = new Resampler(CALL_AUDIO_RATE, sampleRate);
-  private readonly queue = new PlayoutQueue(
-    Math.round(EAR_PRIME_SECONDS * sampleRate),
-    Math.round(EAR_LIMIT_SECONDS * sampleRate),
-  );
+  private readonly queue = new PlayoutQueue(playoutLimits(sampleRate), Math.round(EAR_LIMIT_SECONDS * sampleRate));
+  /** One decoder for the life of this node: the page makes a new node for every join. */
+  private readonly decoder = new G722Decoder();
 
   constructor() {
     super();
-    this.port.onmessage = (event: MessageEvent<Int16Array>) => {
-      const pcm = event.data;
+    // bytes are G.722, samples are samples
+    this.port.onmessage = (event: MessageEvent<Int16Array | Uint8Array>) => {
+      const pcm = event.data instanceof Uint8Array ? this.decoder.decode(event.data) : event.data;
       const samples = new Float32Array(pcm.length);
       for (let i = 0; i < pcm.length; i++) samples[i] = (pcm[i] ?? 0) / 32768;
       this.queue.push(this.resampler.process(samples));

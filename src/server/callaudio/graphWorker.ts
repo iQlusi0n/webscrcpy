@@ -66,7 +66,7 @@ function openStream(command: Extract<GraphCommand, { op: "capture" | "playback" 
   try {
     const stream =
       command.op === "playback"
-        ? graph.playback(options)
+        ? graph.playback({ ...options, onStats: (stats) => post({ event: "stats", stream: id, stats }) })
         : graph.capture({ ...options, onPcm: (pcm) => post({ event: "pcm", stream: id, pcm }, [pcm.buffer]) });
     streams.set(id, { graph: command.graph, stream });
   } catch (error) {

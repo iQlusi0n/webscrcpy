@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { floatToS16, PlayoutQueue, Resampler } from "../../src/app/stream/callDsp.ts";
+import type { PlayoutLimits } from "../../src/common/playout.ts";
 
 function tone(frequency: number, rate: number, samples: number, amplitude = 0.5): Float32Array {
   const out = new Float32Array(samples);
@@ -73,35 +74,46 @@ describe("PlayoutQueue", () => {
     return [...out];
   };
 
-  test("plays nothing until the priming amount waits, then in order", () => {
-    const queue = new PlayoutQueue(4, 8);
+  /** In samples. `start` is what must still wait after the first pull. */
+  const limits = (start: number): PlayoutLimits => ({ floor: 0, start, ceiling: 32, window: 8, step: 2, pause: 64 });
+
+  test("plays nothing until its cushion is covered, then in order", () => {
+    const queue = new PlayoutQueue(limits(2), 8);
     queue.push(block(1, 2));
     expect(pull(queue, 2)).toEqual([0, 0]);
     queue.push(block(3, 4));
-    expect(pull(queue, 3)).toEqual([1, 2, 3]);
+    expect(pull(queue, 2)).toEqual([1, 2]);
+    expect(pull(queue, 1)).toEqual([3]);
+  });
+
+  test("pads with silence when it runs dry, and then waits for a larger cushion", () => {
+    const queue = new PlayoutQueue(limits(0), 8);
+    queue.push(block(1, 2, 3));
+    expect(pull(queue, 2)).toEqual([1, 2]);
+    expect(pull(queue, 2)).toEqual([3, 0]);
+    queue.push(block(4));
+    expect(pull(queue, 1)).toEqual([0]);
+    queue.push(block(5, 6));
     expect(pull(queue, 1)).toEqual([4]);
   });
 
-  test("pads with silence when it runs dry and primes again", () => {
-    const queue = new PlayoutQueue(2, 8);
-    queue.push(block(1, 2));
-    expect(pull(queue, 4)).toEqual([1, 2, 0, 0]);
-    queue.push(block(3));
-    expect(pull(queue, 1)).toEqual([0]);
-    queue.push(block(4));
-    expect(pull(queue, 2)).toEqual([3, 4]);
-  });
-
-  test("skips ahead to the priming amount when it has fallen behind", () => {
-    const queue = new PlayoutQueue(2, 4);
+  test("skips ahead to its cushion when it has fallen behind", () => {
+    const queue = new PlayoutQueue(limits(2), 4);
     queue.push(block(1, 2, 3, 4));
     queue.push(block(5, 6));
     expect(queue.size).toBe(2);
+    queue.push(block(7, 8));
     expect(pull(queue, 2)).toEqual([5, 6]);
   });
 
+  test("of more at once than it may hold, only the newest is played", () => {
+    const queue = new PlayoutQueue(limits(0), 4);
+    queue.push(block(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+    expect(pull(queue, 4)).toEqual([7, 8, 9, 10]);
+  });
+
   test("wraps around its storage without mixing old and new samples", () => {
-    const queue = new PlayoutQueue(1, 4);
+    const queue = new PlayoutQueue(limits(0), 4);
     for (let round = 0; round < 5; round++) {
       queue.push(block(round, round + 0.5, round + 0.25));
       expect(pull(queue, 3)).toEqual([round, round + 0.5, round + 0.25]);

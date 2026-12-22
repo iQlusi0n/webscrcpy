@@ -88,6 +88,58 @@
   color: #fff;
 }
 
+.stream-toolbar-button:disabled {
+  opacity: 0.35;
+  cursor: default;
+  background: none;
+}
+
+.stream-toolbar-answer {
+  color: var(--success, #2e9e5b);
+}
+
+.stream-toolbar-end {
+  color: var(--error, #d64545);
+}
+
+/* a call is up and nobody hears it yet: the headset button asks to be pressed */
+.stream-toolbar-button.stream-toolbar-waiting {
+  border-color: var(--accent, #4c8dff);
+  animation: stream-toolbar-waiting 1.6s ease-in-out infinite;
+}
+
+@keyframes stream-toolbar-waiting {
+  50% {
+    background: var(--accent, #4c8dff);
+    color: var(--accent-fg, #fff);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stream-toolbar-button.stream-toolbar-waiting {
+    animation: none;
+    background: var(--surface-2, #2a2a30);
+  }
+}
+
+/* the open microphone's level, along the bottom of the mute button (--call-level: 0 to 1) */
+.stream-toolbar-meter {
+  position: relative;
+}
+
+.stream-toolbar-meter::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  right: 5px;
+  bottom: 3px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--success, #2e9e5b);
+  transform: scaleX(var(--call-level, 0));
+  transform-origin: left;
+}
+
 .stream-video {
   --stream-fit-height: min(
     var(--stream-max-height, 100vh),
@@ -236,6 +288,42 @@
   overflow: hidden;
   text-overflow: ellipsis;
   pointer-events: none;
+}
+
+/* the choice of microphone and speaker: beside the toolbar in either orientation */
+.stream-call-panel {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 3;
+  display: grid;
+  gap: 8px;
+  max-width: calc(100% - 16px);
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #2d2d33);
+  border-radius: 8px;
+  background: var(--surface, #1b1b1f);
+  color: var(--fg, #e8e8ea);
+  font:
+    13px / 1.3 system-ui,
+    sans-serif;
+}
+
+.stream-call-panel-row {
+  display: grid;
+  gap: 4px;
+}
+
+.stream-call-panel-row select {
+  min-width: 0;
+  max-width: 260px;
+  padding: 4px 6px;
+  border: 1px solid var(--border, #2d2d33);
+  border-radius: 6px;
+  background: var(--surface-2, #2a2a30);
+  color: inherit;
+  font: inherit;
 }
 
 /* above the file-drop toast so both stay readable; a sentence, so it may wrap */

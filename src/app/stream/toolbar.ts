@@ -19,9 +19,16 @@ export interface ToolbarCallbacks {
   /** Asked for, not done: the buttons follow `setCallAudio`, since switching on can fail or take a prompt. */
   callAudio(on: boolean): void;
   callMute(muted: boolean): void;
+  /** take the call's microphone from the browser that holds it */
+  callTake(): void;
+  /** show or hide the choice of microphone and speaker */
+  callDevices(open: boolean): void;
 }
 
 export type ToolbarToggles = Record<ToggleName, boolean>;
+
+/** A telephone handset, earpiece up; lying face down it is the sign for hanging up. */
+const HANDSET = "M5 3h3l2 5-2.5 1.5a11 11 0 0 0 5 5L14 12l5 2v3a2 2 0 0 1-2 2A14 14 0 0 1 3 5a2 2 0 0 1 2-2z";
 
 const ICONS: Record<string, string> = {
   power: '<path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>',
@@ -49,6 +56,12 @@ const ICONS: Record<string, string> = {
     '<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2" y="14" width="5" height="6" rx="1.5"/><rect x="17" y="14" width="5" height="6" rx="1.5"/><path d="M19.5 20c0 1.2-2 2-5.5 2"/>',
   callMute:
     '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/><path d="M3 3l18 18"/>',
+  callTake:
+    '<rect x="7" y="2" width="6" height="12" rx="3"/><path d="M3 11a7 7 0 0 0 14 0"/><path d="M10 18v4"/><path d="M20 10V3"/><path d="M17 6l3-3 3 3"/>',
+  callDevices:
+    '<path d="M4 6h8M16 6h4M4 12h2M10 12h10M4 18h10M18 18h2"/><circle cx="14" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
+  callAnswer: `<path d="${HANDSET}"/>`,
+  callEnd: `<path transform="rotate(135 12 12)" d="${HANDSET}"/>`,
 };
 
 function icon(name: string): string {
@@ -60,6 +73,10 @@ const LINE_OPTIONS: readonly number[] = [1, 2, 4];
 
 const CALL_AUDIO_TITLE = "Call audio: use this computer's microphone and speakers for the phone's calls";
 const CALL_MUTE_TITLE = "Mute your microphone in the call";
+const CALL_TAKE_TITLE = "Take the microphone: another browser is the one talking in this call";
+const CALL_DEVICES_TITLE = "Choose the microphone and the speaker for calls";
+const CALL_ANSWER_TITLE = "Answer the call that is ringing";
+const CALL_END_TITLE = "Hang up";
 
 export type ToolbarOrientation = "vertical" | "horizontal";
 
@@ -69,8 +86,13 @@ export class Toolbar {
   private readonly callGroup: HTMLElement;
   private readonly callButton: HTMLButtonElement;
   private readonly muteButton: HTMLButtonElement;
+  private readonly takeButton: HTMLButtonElement;
+  private readonly devicesButton: HTMLButtonElement;
+  private readonly endButton: HTMLButtonElement;
   private readonly resizeObserver: ResizeObserver;
   private reflowFrame = 0;
+  private levelFrame = 0;
+  private level = 0;
 
   constructor(
     initial: ToolbarToggles,
@@ -125,21 +147,62 @@ export class Toolbar {
     this.muteButton = this.actionButton(CALL_MUTE_TITLE, "callMute", () =>
       cb.callMute(this.muteButton.getAttribute("aria-pressed") !== "true"),
     );
-    this.callButton.setAttribute("aria-pressed", "false");
-    this.muteButton.setAttribute("aria-pressed", "false");
-    this.muteButton.hidden = true;
-    this.callGroup.append(this.callButton, this.muteButton);
+    this.muteButton.classList.add("stream-toolbar-meter");
+    this.takeButton = this.actionButton(CALL_TAKE_TITLE, "callTake", () => cb.callTake());
+    this.devicesButton = this.actionButton(CALL_DEVICES_TITLE, "callDevices", () =>
+      cb.callDevices(this.devicesButton.getAttribute("aria-pressed") !== "true"),
+    );
+    // The phone's own call keys. Hanging up is offered only during a call: with none, the phone takes the key for "sleep".
+    const answerButton = this.actionButton(CALL_ANSWER_TITLE, "callAnswer", () => this.tapKey(AndroidKey.CALL));
+    answerButton.classList.add("stream-toolbar-answer");
+    this.endButton = this.actionButton(CALL_END_TITLE, "callEnd", () => this.tapKey(AndroidKey.ENDCALL));
+    this.endButton.classList.add("stream-toolbar-end");
+    this.endButton.disabled = true;
+    for (const toggle of [this.callButton, this.muteButton, this.devicesButton])
+      toggle.setAttribute("aria-pressed", "false");
+    for (const later of [this.muteButton, this.takeButton, this.devicesButton]) later.hidden = true;
+    this.callGroup.append(
+      answerButton,
+      this.endButton,
+      this.callButton,
+      this.muteButton,
+      this.takeButton,
+      this.devicesButton,
+    );
   }
 
   setCallAudio(view: CallAudioView): void {
-    const layoutChanged = this.callGroup.hidden === view.offered || this.muteButton.hidden === view.on;
+    const shown = [this.callGroup, this.muteButton, this.takeButton, this.devicesButton].map((e) => e.hidden);
     this.callGroup.hidden = !view.offered;
+    this.endButton.disabled = !view.call;
     this.callButton.setAttribute("aria-pressed", view.on ? "true" : "false");
     this.callButton.classList.toggle("stream-toolbar-live", view.live);
+    // a call is up and its audio is going nowhere: the button to press
+    this.callButton.classList.toggle("stream-toolbar-waiting", view.call && !view.on);
     this.callButton.title = view.note ? `${CALL_AUDIO_TITLE} (${view.note})` : CALL_AUDIO_TITLE;
-    this.muteButton.hidden = !view.on;
+    this.muteButton.hidden = !view.on || view.taken;
     this.muteButton.setAttribute("aria-pressed", view.muted ? "true" : "false");
+    this.takeButton.hidden = !view.taken;
+    this.devicesButton.hidden = !view.on;
+    const layoutChanged = [this.callGroup, this.muteButton, this.takeButton, this.devicesButton].some(
+      (element, index) => element.hidden !== shown[index],
+    );
     if (layoutChanged) this.reflow();
+  }
+
+  /** Whether the choice of devices is showing, which is the host's to say. */
+  setCallDevicesOpen(open: boolean): void {
+    this.devicesButton.setAttribute("aria-pressed", open ? "true" : "false");
+  }
+
+  /** The open microphone's level, 0 to 1, drawn on the mute button; called far more often than a frame is painted. */
+  setCallLevel(level: number): void {
+    this.level = level;
+    if (this.levelFrame) return;
+    this.levelFrame = requestAnimationFrame(() => {
+      this.levelFrame = 0;
+      this.muteButton.style.setProperty("--call-level", this.level.toFixed(2));
+    });
   }
 
   /** Beside a portrait picture (vertical) or along the top of a landscape one (horizontal). */
@@ -151,6 +214,7 @@ export class Toolbar {
   destroy(): void {
     this.resizeObserver.disconnect();
     cancelAnimationFrame(this.reflowFrame);
+    cancelAnimationFrame(this.levelFrame);
   }
 
   /**
@@ -225,6 +289,12 @@ export class Toolbar {
       }
     });
     return b;
+  }
+
+  /** A key pressed and let go at once: a click, where the device keys above follow the pointer down and up. */
+  private tapKey(keycode: number): void {
+    this.cb.key(keycode, true);
+    this.cb.key(keycode, false);
   }
 
   private actionButton(title: string, iconName: string, onClick: () => void): HTMLButtonElement {

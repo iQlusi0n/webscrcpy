@@ -4,6 +4,7 @@
  * (workerGraph.ts); this file must stay free of both so the session and its tests never load a
  * native library.
  */
+import { Playout, type PlayoutLimits } from "@common/playout.ts";
 
 /** An object announced by the graph: an audio node, or a device (a Bluetooth peer is one). */
 export interface GraphObject {
@@ -40,6 +41,21 @@ export interface CaptureStream {
   close(): void;
 }
 
+/** How a playback stream's queue is doing since the stream opened; audio in milliseconds. */
+export interface PlaybackStats {
+  /** times it ran dry while audio kept coming */
+  underruns: number;
+  /** audio thrown away: delay nobody needed, what a pause left behind, what did not fit */
+  droppedMs: number;
+  /** what it keeps waiting now (common/playout.ts) */
+  cushionMs: number;
+}
+
+export interface PlaybackOptions extends StreamOptions {
+  /** Every few seconds while the stream plays. */
+  onStats?(stats: PlaybackStats): void;
+}
+
 export interface PlaybackStream {
   /** mono S16LE at the stream's rate; silence is played whenever nothing is queued */
   write(pcm: Uint8Array): void;
@@ -48,7 +64,7 @@ export interface PlaybackStream {
 
 export interface Graph {
   capture(options: CaptureOptions): CaptureStream;
-  playback(options: StreamOptions): PlaybackStream;
+  playback(options: PlaybackOptions): PlaybackStream;
   close(): void;
 }
 
@@ -129,71 +145,69 @@ export function monoS16FormatPod(rate: number): Uint8Array {
 
 /**
  * Bytes waiting to be played: a jitter buffer. The writer and the reader run on different
- * clocks and neither is punctual, so playing starts only once `prime` bytes are waiting, and
- * starts over after the queue has run dry; until then the reader gets silence. Bounded the other
- * way too: with more than `capacity` waiting, all but the newest `prime` bytes are dropped, so a
- * writer that runs fast or a reader that stalled costs one jump, not a delay that stays for the
- * rest of the call.
+ * clocks and neither is punctual, so some audio is kept waiting between them; how much, and
+ * when playing starts and what is thrown away, is Playout's business (common/playout.ts).
+ * Bounded as well: with more than `capacity` waiting, everything above the cushion goes, so a
+ * reader that stalled costs one jump and not a delay for the rest of the call.
  */
 export class PcmQueue {
   private readonly chunks: Uint8Array[] = [];
   private headOffset = 0;
   private queued = 0;
-  private primed = false;
-  /** bytes dropped because the queue was full */
+  private readonly playout: Playout;
+  /** bytes thrown away, for any of the reasons above */
   dropped = 0;
-  /** times the queue ran dry while playing */
-  underruns = 0;
 
   constructor(
     private readonly capacity: number,
-    private readonly prime: number,
-  ) {}
+    limits: PlayoutLimits,
+  ) {
+    this.playout = new Playout(limits);
+  }
 
   get size(): number {
     return this.queued;
   }
 
+  /** times the queue ran dry while audio kept coming */
+  get underruns(): number {
+    return this.playout.underruns;
+  }
+
+  /** bytes it keeps waiting now */
+  get cushion(): number {
+    return this.playout.cushion;
+  }
+
   push(pcm: Uint8Array): void {
     if (pcm.length === 0) return;
+    this.skip(this.playout.pushing(this.queued));
     this.chunks.push(pcm);
     this.queued += pcm.length;
-    if (this.queued <= this.capacity) return;
-    const excess = this.queued - Math.min(this.prime, this.capacity);
-    // whole samples only, or everything after would be shifted by a byte
-    const drop = excess + (excess % BYTES_PER_SAMPLE);
-    this.dropped += Math.min(drop, this.queued);
-    this.skip(drop);
+    if (this.queued > this.capacity) this.skip(this.queued - Math.min(this.playout.cushion, this.capacity));
   }
 
   /** Fills `out` from the queue and zeroes whatever the queue could not supply. Returns the bytes supplied. */
   pull(out: Uint8Array): number {
-    if (!this.primed) {
-      if (this.queued < this.prime || this.queued === 0) {
-        out.fill(0);
-        return 0;
-      }
-      this.primed = true;
-    }
+    const supply = this.playout.take(out.length, this.queued);
     let written = 0;
-    while (written < out.length) {
+    while (written < supply) {
       const head = this.chunks[0];
       if (!head) break;
-      const take = Math.min(head.length - this.headOffset, out.length - written);
+      const take = Math.min(head.length - this.headOffset, supply - written);
       out.set(head.subarray(this.headOffset, this.headOffset + take), written);
       written += take;
       this.advance(head, take);
     }
-    if (written < out.length) {
-      out.fill(0, written);
-      this.primed = false;
-      this.underruns++;
-    }
+    if (written < out.length) out.fill(0, written);
+    else this.skip(this.playout.settle(written, this.queued));
     return written;
   }
 
+  /** Throws away the oldest `bytes`, rounded up to whole samples: everything after would be shifted by a byte. */
   private skip(bytes: number): void {
-    let left = Math.min(bytes, this.queued);
+    let left = Math.min(bytes + (bytes % BYTES_PER_SAMPLE), this.queued);
+    this.dropped += left;
     while (left > 0) {
       const head = this.chunks[0];
       if (!head) break;
