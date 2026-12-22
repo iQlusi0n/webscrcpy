@@ -377,6 +377,28 @@ async function waitForFocus(shell: Shell, what: string, accept: (focus: string) 
   throw new Error(`${what}; focused window is still "${focus}"`);
 }
 
+/**
+ * Centre of a list entry in the middle of the screen, in display pixels. Finding one also proves
+ * the list is drawn: a window is focused before it takes touches, and a touch sent in between is
+ * dropped without a trace.
+ */
+async function listEntry(shell: Shell, displayHeight: number): Promise<{ x: number; y: number }> {
+  // `uiautomator dump` crashes now and then on its own (seen on the Android 14 emulator): retry
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const dump = await shell.run(
+      "uiautomator dump /sdcard/.webscrcpy-ui.xml >/dev/null 2>&1; " +
+        'grep -o \'resource-id="android:id/title"[^>]*bounds="[^"]*"\' /sdcard/.webscrcpy-ui.xml | head -8; ' +
+        "rm -f /sdcard/.webscrcpy-ui.xml",
+      30_000,
+    );
+    const entry = [...dump.matchAll(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/g)]
+      .map((m) => ({ x: (Number(m[1]) + Number(m[3])) / 2, y: (Number(m[2]) + Number(m[4])) / 2 }))
+      .find((p) => p.y > displayHeight * 0.2 && p.y < displayHeight * 0.85);
+    if (entry !== undefined) return entry;
+  }
+  throw new Error("uiautomator found no list entry to tap in Settings");
+}
+
 // ---------------------------------------------------------------- /ws/files
 
 type FilesEvent = { kind: "json"; message: FilesResponse } | { kind: "data"; id: number; chunk: Uint8Array };
@@ -632,33 +654,26 @@ async function main(): Promise<void> {
         }),
       );
     await shell.run("logcat -c");
-    // Two fingers down, apart, and up again: afterwards a single tap must still be a plain tap.
-    finger(MotionAction.DOWN, 0n, 0.45, 0.5);
-    finger(MotionAction.DOWN, 1n, 0.55, 0.5);
+    await listEntry(shell, display.height);
+    const before = await currentFocus(shell);
+    // Two fingers down, dragged apart, and up again: afterwards a single tap must still be a plain
+    // tap. Both drag downwards as they spread: a drag is never a click, and at the top of a list it
+    // scrolls nothing, whichever finger the list follows. Spreading sideways inside one row clicks
+    // that row when the fingers lift, and the tap below then lands on whatever page that opened.
+    finger(MotionAction.DOWN, 0n, 0.45, 0.4);
+    finger(MotionAction.DOWN, 1n, 0.55, 0.4);
     for (let i = 1; i <= 4; i++) {
-      finger(MotionAction.MOVE, 0n, 0.45 - i * 0.02, 0.5);
-      finger(MotionAction.MOVE, 1n, 0.55 + i * 0.02, 0.5);
+      finger(MotionAction.MOVE, 0n, 0.45 - i * 0.02, 0.4 + i * 0.02);
+      finger(MotionAction.MOVE, 1n, 0.55 + i * 0.02, 0.4 + i * 0.02);
       await sleep(30);
     }
-    finger(MotionAction.UP, 1n, 0.63, 0.5);
-    finger(MotionAction.UP, 0n, 0.37, 0.5);
+    finger(MotionAction.UP, 1n, 0.63, 0.48);
+    finger(MotionAction.UP, 0n, 0.37, 0.48);
     await sleep(500);
 
-    const before = await currentFocus(shell);
-    // `uiautomator dump` crashes now and then on its own (seen on the Android 14 emulator): retry
-    let target: { x: number; y: number } | undefined;
-    for (let attempt = 0; attempt < 4 && target === undefined; attempt++) {
-      const dump = await shell.run(
-        "uiautomator dump /sdcard/.webscrcpy-ui.xml >/dev/null 2>&1; " +
-          'grep -o \'resource-id="android:id/title"[^>]*bounds="[^"]*"\' /sdcard/.webscrcpy-ui.xml | head -8; ' +
-          "rm -f /sdcard/.webscrcpy-ui.xml",
-        30_000,
-      );
-      target = [...dump.matchAll(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/g)]
-        .map((m) => ({ x: (Number(m[1]) + Number(m[3])) / 2, y: (Number(m[2]) + Number(m[4])) / 2 }))
-        .find((p) => p.y > display.height * 0.2 && p.y < display.height * 0.85);
-    }
-    if (target === undefined) throw new Error("uiautomator found no list entry to tap in Settings");
+    const target = await listEntry(shell, display.height);
+    const settled = await currentFocus(shell);
+    if (settled !== before) throw new Error(`the two-finger drag opened something; focused window is "${settled}"`);
     finger(MotionAction.DOWN, 0n, target.x / display.width, target.y / display.height);
     await sleep(80);
     finger(MotionAction.UP, 0n, target.x / display.width, target.y / display.height);
@@ -670,7 +685,7 @@ async function main(): Promise<void> {
     if (warnings !== "0") throw new Error(`scrcpy-server logged ${warnings} pointer warnings`);
     s.key(AndroidKey.BACK);
     await waitForFocus(shell, "BACK did not return to the Settings list", (focus) => focus === before);
-    return `pinch then tap at ${Math.round(target.x)},${Math.round(target.y)} opened ${after.split(" ").pop()}; BACK returned`;
+    return `two-finger drag then tap at ${Math.round(target.x)},${Math.round(target.y)} opened ${after.split(" ").pop()}; BACK returned`;
   });
 
   await step("rotate", args.skip, async () => {
